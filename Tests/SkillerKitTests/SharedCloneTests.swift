@@ -115,6 +115,21 @@ struct SharedCloneTests {
         #expect(applier.isManaged(applier.link(for: "gone")))
     }
 
+    @Test("lock entries spelling one GitHub repository in different case share its clone")
+    func mixedCaseEntriesShareClone() throws {
+        let json = #"""
+        {"version": 1, "skills": [
+          {"name": "a", "host": "github.com", "owner": "avdlee", "repo": "xcode-skill", "skillPath": "skills/a", "commit": "1111111"},
+          {"name": "b", "host": "github.com", "owner": "AvdLee", "repo": "Xcode-Skill", "skillPath": "skills/b", "commit": "1111111"}
+        ]}
+        """#
+        var lock = try JSONDecoder().decode(LockFile.self, from: Data(json.utf8))
+
+        #expect(lock.skillsByClone.count == 1)
+        #expect(Set(lock.moveClone("github.com/avdlee/xcode-skill", to: "2222222")) == ["a", "b"])
+        #expect(lock["b"]?.owner == "avdlee")
+    }
+
     @Test("sync puts a clone on the newest commit its entries disagree on, whatever their order")
     func syncReconcilesDisagreeingEntries() async throws {
         let fixture = try Fixture(skills: ["alpha"])

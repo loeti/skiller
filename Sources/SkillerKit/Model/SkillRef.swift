@@ -25,13 +25,38 @@ public struct SkillRef: Sendable, Hashable, Codable {
 
     public init(host: String = SkillRef.defaultHost, owner: String, repo: String, skillID: String? = nil, gitRef: String? = nil) {
         self.host = host
-        self.owner = owner
-        self.repo = repo
+        self.owner = Self.canonicalName(owner, host: host)
+        self.repo = Self.canonicalName(repo, host: host)
         self.skillID = skillID
         self.gitRef = gitRef
     }
 
+    /// `last-search.json` stores refs as registries spelled them; decoding goes through `init`
+    /// so they are canonical like every other ref.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            host: try container.decodeIfPresent(String.self, forKey: .host) ?? Self.defaultHost,
+            owner: try container.decode(String.self, forKey: .owner),
+            repo: try container.decode(String.self, forKey: .repo),
+            skillID: try container.decodeIfPresent(String.self, forKey: .skillID),
+            gitRef: try container.decodeIfPresent(String.self, forKey: .gitRef)
+        )
+    }
+
     public static let defaultHost = "github.com"
+
+    /// An owner or repository name as skiller stores it.
+    ///
+    /// GitHub ignores case in both, and registries spell them as they please —
+    /// `AvdLee/Xcode-Build-Optimization-Agent-Skill` and `avdlee/xcode-build-optimization-agent-skill`
+    /// are one repository. The lock keys clones on these names and `downloads/` paths are built
+    /// from them, so two spellings became two clones in the lock but, on a case-insensitive file
+    /// system, one directory, whose commit only one of the two then followed. Other hosts may
+    /// well be case-sensitive, so their names are kept as written.
+    public static func canonicalName(_ name: String, host: String) -> String {
+        host == defaultHost ? name.lowercased() : name
+    }
 
     /// `owner/repo` — identifies the clone, independent of which skill is wanted. Prefixed with
     /// the host for anything but GitHub, where `owner/repo` alone would be ambiguous.

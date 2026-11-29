@@ -132,8 +132,8 @@ public struct LockedSkill: Codable, Sendable, Equatable {
         self.name = name
         self.origin = origin
         self.host = host
-        self.owner = owner
-        self.repo = repo
+        self.owner = SkillRef.canonicalName(owner, host: host)
+        self.repo = SkillRef.canonicalName(repo, host: host)
         self.skillPath = skillPath
         self.gitRef = gitRef
         self.commit = commit
@@ -153,8 +153,9 @@ public struct LockedSkill: Codable, Sendable, Equatable {
         name = try container.decode(String.self, forKey: .name)
         origin = try container.decodeIfPresent(SkillOrigin.self, forKey: .origin) ?? .git
         host = try container.decodeIfPresent(String.self, forKey: .host) ?? ""
-        owner = try container.decodeIfPresent(String.self, forKey: .owner) ?? ""
-        repo = try container.decodeIfPresent(String.self, forKey: .repo) ?? ""
+        // Lock files written before names were canonical may spell one clone two ways.
+        owner = SkillRef.canonicalName(try container.decodeIfPresent(String.self, forKey: .owner) ?? "", host: host)
+        repo = SkillRef.canonicalName(try container.decodeIfPresent(String.self, forKey: .repo) ?? "", host: host)
         skillPath = try container.decodeIfPresent(String.self, forKey: .skillPath) ?? ""
         gitRef = try container.decodeIfPresent(String.self, forKey: .gitRef)
         commit = try container.decodeIfPresent(String.self, forKey: .commit) ?? ""

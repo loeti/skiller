@@ -125,6 +125,22 @@ struct SkillRefTests {
         #expect(try SkillRef(parsing: "github.com/owner/repo").repoSlug == "owner/repo")
     }
 
+    @Test("GitHub owner and repo are stored in one case, other hosts as written")
+    func canonicalCaseOnGitHub() throws {
+        let mixed = try SkillRef(parsing: "https://github.com/AvdLee/Xcode-Build-Optimization-Agent-Skill/tree/main/skills/x")
+        let lower = try SkillRef(parsing: "avdlee/xcode-build-optimization-agent-skill/skills/x")
+        #expect(mixed.repoSlug == lower.repoSlug)
+        #expect(mixed.repoSlug == "avdlee/xcode-build-optimization-agent-skill")
+        // The skill path is a path inside the clone, which git compares exactly.
+        #expect(try SkillRef(parsing: "Owner/Repo/Skills/X").skillID == "Skills/X")
+
+        #expect(try SkillRef(parsing: "git.example.org/Team/Skills").repoSlug == "git.example.org/Team/Skills")
+
+        // Refs saved by `search` go through the same normalisation when read back.
+        let saved = Data(#"{"host":"github.com","owner":"AvdLee","repo":"Repo","skillID":"x"}"#.utf8)
+        #expect(try JSONDecoder().decode(SkillRef.self, from: saved).repoSlug == "avdlee/repo")
+    }
+
     @Test("clone URL is derived from host, owner and repo")
     func buildsCloneURL() throws {
         let ref = try SkillRef(parsing: "owner/repo/skill")
