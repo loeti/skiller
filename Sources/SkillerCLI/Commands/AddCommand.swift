@@ -7,8 +7,9 @@ struct AddCommand: AsyncParsableCommand {
         commandName: "add",
         abstract: "Clone a skill and expose it under installs/.",
         discussion: """
-            The reference can be owner/repo, owner/repo/skill-id, a github.com URL, or the \
-            number of a row from the last `skiller search`.
+            The reference can be owner/repo, owner/repo/skill-id, a repository or tree URL \
+            (GitHub, GitLab, Forgejo/Gitea such as Codeberg), an SSH address, host/owner/repo \
+            for a host other than GitHub, or the number of a row from the last `skiller search`.
 
             Giving only owner/repo installs every skill in that repository.
             """
@@ -78,6 +79,13 @@ struct AddCommand: AsyncParsableCommand {
         if outcomes.count > 1 {
             print("")
             print("\(outcomes.count) skills installed from \(skillRef.repoSlug).")
+        }
+        if let first = outcomes.first, !first.alsoMoved.isEmpty {
+            print("")
+            print(
+                "Also moved to \(first.commit.prefix(7)), sharing the clone of \(skillRef.repoSlug): "
+                    + first.alsoMoved.sorted().joined(separator: ", ")
+            )
         }
     }
 }

@@ -17,6 +17,19 @@ public enum WorkspaceDoctor {
             case brokenGroupLink
             case unreferencedDownload
             case unadoptedDirectory
+            /// Entries sharing one clone record different commits.
+            case inconsistentRepositoryCommit
+            /// An entry's commit is not the one its clone has checked out.
+            case commitMismatch
+            // Project checks, from `ProjectDoctor`.
+            /// `.agents/skills.json` exists but does not parse or validate.
+            case manifestUnreadable
+            /// A vendored copy differs from the hash recorded when it was made.
+            case vendorModified
+            case vendorMissing
+            case localSkillMissing
+            /// A link in `.claude/skills/` the manifest calls for is missing or wrong.
+            case projectLinkMissing
         }
 
         public var kind: Kind
@@ -28,7 +41,7 @@ public enum WorkspaceDoctor {
         public var isRepairableBySync: Bool
     }
 
-    public static func diagnose(_ workspace: Workspace) -> [Issue] {
+    public static func diagnose(_ workspace: Workspace, git: GitClient = GitClient()) async -> [Issue] {
         var issues: [Issue] = []
         let layout = workspace.layout
         let fileManager = FileManager.default
@@ -217,7 +230,52 @@ public enum WorkspaceDoctor {
             ))
         }
 
+        // 7. Commits. Every skill from one repository is a path into the same working tree, so
+        // the lock can only be right if all of them name the commit that tree is at.
+        issues += await commitIssues(in: workspace, git: git)
+
         _ = fileManager
+        return issues
+    }
+
+    static func commitIssues(in workspace: Workspace, git: GitClient) async -> [Issue] {
+        var issues: [Issue] = []
+        let canAskGit = (try? await git.ensureAvailable()) != nil
+
+        for (_, entries) in workspace.lock.skillsByClone {
+            guard let first = entries.first else { continue }
+            let repositoryDirectory = workspace.layout.repositoryDirectory(for: first)
+            // A missing clone is already reported above.
+            guard git.isRepository(repositoryDirectory) else { continue }
+            let path = relative(repositoryDirectory, in: workspace)
+            let locked = entries.filter { !$0.commit.isEmpty }
+
+            if Set(locked.map(\.commit)).count > 1 {
+                let listing = locked
+                    .map { "\($0.name) @ \(git.shortCommit($0.commit))" }
+                    .joined(separator: ", ")
+                issues.append(Issue(
+                    kind: .inconsistentRepositoryCommit,
+                    path: path,
+                    detail: "skills sharing this clone record different commits: \(listing)",
+                    fix: "skiller sync (moves them all to the newest), or skiller sync --update",
+                    isRepairableBySync: true
+                ))
+                // Every entry but one would also show up as a mismatch; that adds nothing.
+                continue
+            }
+
+            guard canAskGit, let head = try? await git.headCommit(in: repositoryDirectory) else { continue }
+            for entry in locked where entry.commit != head {
+                issues.append(Issue(
+                    kind: .commitMismatch,
+                    path: path,
+                    detail: "'\(entry.name)' is locked at \(git.shortCommit(entry.commit)), the clone is at \(git.shortCommit(head))",
+                    fix: "skiller sync to restore the locked commit, or skiller sync --update",
+                    isRepairableBySync: true
+                ))
+            }
+        }
         return issues
     }
 

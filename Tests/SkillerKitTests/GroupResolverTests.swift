@@ -292,14 +292,14 @@ struct GroupResolverTests {
     }
 
     @Test("doctor does not mistake a group link for a broken skill link")
-    func doctorAcceptsGroupLinks() throws {
+    func doctorAcceptsGroupLinks() async throws {
         let fixture = try Fixture()
         try fixture.install("s")
         try fixture.link("s", into: "swift")
         try fixture.makeGroup("ios")
         try fixture.linkGroup("swift", into: "ios")
 
-        let issues = WorkspaceDoctor.diagnose(fixture.workspace)
+        let issues = await WorkspaceDoctor.diagnose(fixture.workspace)
         #expect(!issues.contains { $0.path == "skills/ios/swift" })
     }
 
@@ -445,19 +445,99 @@ struct GroupResolverTests {
 
     // MARK: - .gitignore
 
-    @Test(".claude/ is appended to an existing .gitignore exactly once")
-    func appendsGitignoreEntry() throws {
+    @Test("only the applied links are ignored, inside a block, and the rest of .gitignore is kept")
+    func writesGitignoreBlock() throws {
         let fixture = try Fixture()
+        for name in ["b", "a"] {
+            try fixture.install(name)
+            try fixture.link(name, into: "group")
+        }
         let project = try fixture.project()
         let gitignore = project.appending(path: ".gitignore", directoryHint: .notDirectory)
-        // No trailing newline: the entry must not be glued onto '.build'.
+        // No trailing newline: the block must not be glued onto '.build'.
         try ".build".write(to: gitignore, atomically: true, encoding: .utf8)
 
         let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
-        #expect(try applier.ensureGitignore(dryRun: false) == .appended)
-        #expect(try String(contentsOf: gitignore, encoding: .utf8) == ".build\n.claude/\n")
+        let skills = try GroupResolver.resolve(groups: ["group"], in: fixture.workspace).skills
+        let report = try applier.apply(skills)
 
-        #expect(try applier.ensureGitignore(dryRun: false) == .alreadyCovered)
+        #expect(report.gitignore == .updated)
+        #expect(try String(contentsOf: gitignore, encoding: .utf8) == """
+            .build
+            # >>> skiller
+            .claude/skills/a
+            .claude/skills/b
+            # <<< skiller
+
+            """)
+        #expect(try applier.apply(skills).gitignore == .unchanged)
+    }
+
+    @Test("--clean takes removed links out of the block, and an empty block disappears")
+    func cleanMaintainsBlock() throws {
+        let fixture = try Fixture()
+        try fixture.install("old")
+        try fixture.link("old", into: "before")
+        try fixture.install("new")
+        try fixture.link("new", into: "after")
+        let project = try fixture.project()
+        let gitignore = project.appending(path: ".gitignore", directoryHint: .notDirectory)
+        try "# mine\n".write(to: gitignore, atomically: true, encoding: .utf8)
+
+        let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
+        _ = try applier.apply(try GroupResolver.resolve(groups: ["before"], in: fixture.workspace).skills)
+        // Without --clean the old link survives, so it stays ignored.
+        _ = try applier.apply(try GroupResolver.resolve(groups: ["after"], in: fixture.workspace).skills)
+        #expect(try String(contentsOf: gitignore, encoding: .utf8).contains(".claude/skills/old"))
+
+        _ = try applier.apply(
+            try GroupResolver.resolve(groups: ["after"], in: fixture.workspace).skills,
+            clean: true
+        )
+        let cleaned = try String(contentsOf: gitignore, encoding: .utf8)
+        #expect(!cleaned.contains(".claude/skills/old"))
+        #expect(cleaned.contains(".claude/skills/new"))
+
+        _ = try applier.apply([], clean: true)
+        #expect(try String(contentsOf: gitignore, encoding: .utf8) == "# mine\n")
+    }
+
+    @Test("an old '.claude/' line is replaced when .claude/ holds nothing but links")
+    func migratesLegacyEntry() throws {
+        let fixture = try Fixture()
+        try fixture.install("skill")
+        try fixture.link("skill", into: "group")
+        let project = try fixture.project()
+        let gitignore = project.appending(path: ".gitignore", directoryHint: .notDirectory)
+        try ".build\n.claude/\n".write(to: gitignore, atomically: true, encoding: .utf8)
+
+        let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
+        let report = try applier.apply(try GroupResolver.resolve(groups: ["group"], in: fixture.workspace).skills)
+
+        #expect(report.legacyGitignoreEntry == .migrated)
+        #expect(try String(contentsOf: gitignore, encoding: .utf8)
+            == ".build\n# >>> skiller\n.claude/skills/skill\n# <<< skiller\n")
+    }
+
+    @Test("an old '.claude/' line is kept when .claude/ holds the project's own files")
+    func keepsLegacyEntryNextToProjectFiles() throws {
+        let fixture = try Fixture()
+        try fixture.install("skill")
+        try fixture.link("skill", into: "group")
+        let project = try fixture.project()
+        let gitignore = project.appending(path: ".gitignore", directoryHint: .notDirectory)
+        try ".claude/\n".write(to: gitignore, atomically: true, encoding: .utf8)
+        let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
+        try FileManager.default.createDirectory(at: applier.claudeDirectory, withIntermediateDirectories: true)
+        try "{}".write(
+            to: applier.claudeDirectory.appending(path: "settings.json", directoryHint: .notDirectory),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let report = try applier.apply(try GroupResolver.resolve(groups: ["group"], in: fixture.workspace).skills)
+        #expect(report.legacyGitignoreEntry == .kept)
+        #expect(try String(contentsOf: gitignore, encoding: .utf8).hasPrefix(".claude/\n"))
     }
 
     @Test("an existing entry is recognised in any spelling git accepts")
@@ -471,19 +551,27 @@ struct GroupResolverTests {
         #expect(!ProjectApplier.ignoresClaudeDirectory(".claude-extra/\n"))
     }
 
+    @Test("the block is rewritten in place and names are escaped as literal patterns")
+    func rewritesBlockInPlace() {
+        let before = "a\n# >>> skiller\n.claude/skills/x\n# <<< skiller\nb\n"
+        let after = ProjectApplier.rewriteGitignore(before, ignoring: ["y", "#odd*"], dropLegacyEntry: false)
+        #expect(after == "a\n# >>> skiller\n.claude/skills/\\#odd\\*\n.claude/skills/y\n# <<< skiller\nb\n")
+    }
+
     @Test("no .gitignore is created outside a git working tree")
     func skipsGitignoreOutsideRepository() throws {
         let fixture = try Fixture()
         let project = try fixture.project()
         let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
-        #expect(try applier.ensureGitignore(dryRun: false) == .skippedNoRepository)
+        #expect(try applier.updateGitignore(ignoring: ["s"], dryRun: false).0 == .skippedNoRepository)
         #expect(!FileManager.default.fileExists(atPath: applier.gitignoreFile.path(percentEncoded: false)))
 
         try FileManager.default.createDirectory(
             at: project.appending(path: ".git", directoryHint: .isDirectory),
             withIntermediateDirectories: true
         )
-        #expect(try applier.ensureGitignore(dryRun: false) == .created)
-        #expect(try String(contentsOf: applier.gitignoreFile, encoding: .utf8) == ".claude/\n")
+        #expect(try applier.updateGitignore(ignoring: ["s"], dryRun: false).0 == .created)
+        #expect(try String(contentsOf: applier.gitignoreFile, encoding: .utf8)
+            == "# >>> skiller\n.claude/skills/s\n# <<< skiller\n")
     }
 }

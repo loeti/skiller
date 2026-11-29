@@ -17,6 +17,19 @@ struct ApplyCommand: AsyncParsableCommand {
 
             Links are left alone unless they are ours: anything else in .claude/skills/ \
             survives, and --clean only ever removes symlinks, never real directories.
+
+            The links are listed in a block in .gitignore between '# >>> skiller' and \
+            '# <<< skiller'. apply rewrites that block and nothing else, so the rest of \
+            .claude/ can still be versioned.
+
+            Those links only work on this machine. To share skills with a team, record them \
+            in the checked-in manifest .agents/skills.json:
+
+              --pin     records source and commit. Others run `skiller install`, or the \
+                        generated scripts/install-skills.sh without skiller.
+              --vendor  copies the skill into .agents/skills/<name>/ and links it relatively. \
+                        Works after git clone with no tool at all. Skills with an unclear \
+                        licence are refused unless --allow-unknown-licence is given.
             """
     )
 
@@ -37,6 +50,24 @@ struct ApplyCommand: AsyncParsableCommand {
 
     @Flag(name: .long, help: "Leave .gitignore alone.")
     var noGitignore = false
+
+    @Flag(name: .long, help: "Copy the skills into .agents/skills/ and record them in .agents/skills.json.")
+    var vendor = false
+
+    @Flag(name: .long, help: "Link as usual and record source and commit in .agents/skills.json.")
+    var pin = false
+
+    @Flag(name: .customLong("allow-unknown-licence"), help: "Vendor skills even if their licence is unclear.")
+    var allowUnknownLicence = false
+
+    func validate() throws {
+        if vendor && pin {
+            throw ValidationError("--vendor and --pin are alternatives; pick one.")
+        }
+        if allowUnknownLicence && !vendor {
+            throw ValidationError("--allow-unknown-licence only applies to --vendor.")
+        }
+    }
 
     @OptionGroup var workspaceOptions: WorkspaceOptions
 
@@ -69,6 +100,9 @@ struct ApplyCommand: AsyncParsableCommand {
         let applier = ProjectApplier(projectRoot: projectRoot, workspace: workspace)
         let outcome = try applier.apply(
             resolution.skills,
+            mode: vendor ? .vendor : pin ? .pin : .link,
+            lock: workspace.lock,
+            allowUnknownLicence: allowUnknownLicence,
             clean: clean,
             dryRun: dryRun,
             updateGitignore: !noGitignore
@@ -105,6 +139,12 @@ struct ApplyCommand: AsyncParsableCommand {
             uniquingKeysWith: { first, _ in first }
         )
 
+        if let reason = outcome.unreadableManifest {
+            print(
+                "warning: .agents/skills.json cannot be read (\(reason)) — linking without it and "
+                    + "leaving it untouched. --pin and --vendor need it fixed first."
+            )
+        }
         for name in outcome.created.sorted() {
             print("link     \(target)/\(name)  ← \(sourceGroup[name] ?? "")")
         }
@@ -114,8 +154,20 @@ struct ApplyCommand: AsyncParsableCommand {
         for name in outcome.removed.sorted() {
             print("remove   \(target)/\(name)")
         }
+        for name in outcome.vendored.sorted() {
+            print("copy     .agents/skills/\(name)")
+        }
         for name in outcome.blocked.sorted() {
-            print("blocked  \(target)/\(name) is a real file or directory — left untouched")
+            print("blocked  \(target)/\(name) or .agents/skills/\(name) is not ours — left untouched")
+        }
+        for path in outcome.skippedLinks.sorted() {
+            print("skipped  \(path) links outside the skill — not copied")
+        }
+        for name in outcome.modified.sorted() {
+            print("modified .agents/skills/\(name) was edited since it was vendored — left untouched")
+        }
+        for name in outcome.keptByManifest.sorted() {
+            print("kept     \(name) is checked in according to .agents/skills.json — left as it is")
         }
 
         print("")
@@ -132,14 +184,32 @@ struct ApplyCommand: AsyncParsableCommand {
             )
         }
 
+        let would = dryRun ? "would " : ""
+        if outcome.manifestUpdated {
+            print("\(would)\(dryRun ? "update" : "updated") .agents/skills.json")
+        }
+        if outcome.installScriptWritten {
+            print("\(would)\(dryRun ? "write" : "wrote") \(ProjectApplier.installScriptPath)")
+        }
         switch outcome.gitignore {
         case .created:
-            print(dryRun ? "would create .gitignore with '.claude/'" : "created .gitignore with '.claude/'")
-        case .appended:
-            print(dryRun ? "would add '.claude/' to .gitignore" : "added '.claude/' to .gitignore")
+            print("\(dryRun ? "would create" : "created") .gitignore with the skiller block")
+        case .updated:
+            print("\(dryRun ? "would update" : "updated") the skiller block in .gitignore")
         case .skippedNoRepository:
             print("no .gitignore and no git repository here — left alone")
-        case .alreadyCovered, .disabled:
+        case .unchanged, .disabled:
+            break
+        }
+        switch outcome.legacyGitignoreEntry {
+        case .migrated:
+            print("\(would)\(dryRun ? "replace" : "replaced") '.claude/' in .gitignore — only the links are ignored now")
+        case .kept:
+            print(
+                "note: a line in .gitignore still ignores all of .claude/. Remove it if an older "
+                    + "skiller added it and you want to version the rest of .claude/."
+            )
+        case .none:
             break
         }
 

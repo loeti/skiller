@@ -28,6 +28,9 @@ public struct SkillInstaller: Sendable {
         case noSuchGroup(String)
         case groupContainsItself(group: String, target: String)
         case ambiguousLinkTarget(String)
+        case fetchFailedForMissingSkill(notFound: String, repoSlug: String, reason: String)
+        case localChangesBlockFetch(notFound: String, repoSlug: String)
+        case pinnedCommitNeedsSharedClone(name: String, commit: String, sharers: [String])
 
         public var description: String {
             switch self {
@@ -47,6 +50,26 @@ public struct SkillInstaller: Sendable {
                 """
             case .notAdoptable(let path, let reason):
                 "Cannot adopt '\(path)': \(reason)."
+            case .fetchFailedForMissingSkill(let notFound, let repoSlug, let reason):
+                """
+                \(notFound)
+                The existing clone of \(repoSlug) may simply predate the skill, but fetching it failed:
+                \(reason)
+                Re-run with --update once the repository is reachable.
+                """
+            case .localChangesBlockFetch(let notFound, let repoSlug):
+                """
+                \(notFound)
+                The existing clone of \(repoSlug) may simply predate the skill, but it has \
+                uncommitted changes, and fetching would reset over them. Commit or discard them \
+                in its downloads/ directory, then re-run.
+                """
+            case .pinnedCommitNeedsSharedClone(let name, let commit, let sharers):
+                """
+                '\(name)' is only found at the pinned commit \(commit), and the clone it needs \
+                is shared with \(sharers.joined(separator: ", ")), which would move along. \
+                Re-run with --checkout to move them all.
+                """
             case .noSuchGroup(let group):
                 "No group 'skills/\(group)'."
             case .groupContainsItself(let group, let target):
@@ -85,6 +108,9 @@ public struct SkillInstaller: Sendable {
         public var group: String?
         /// True when the lock already had this skill at this commit and nothing was fetched.
         public var wasUpToDate: Bool
+        /// Other installed skills from the same clone whose lock entries moved to `commit`,
+        /// because fetching for this one moved the working tree they all share.
+        public var alsoMoved: [String] = []
     }
 
     // MARK: - Install
@@ -96,6 +122,65 @@ public struct SkillInstaller: Sendable {
         group: String? = nil,
         forceUpdate: Bool = false,
         onProgress: (@Sendable (Progress) -> Void)? = nil
+    ) async throws -> [InstallOutcome] {
+        try await install(
+            ref: ref,
+            as: explicitName,
+            group: group,
+            forceUpdate: forceUpdate,
+            fetchIfMissing: true,
+            atCommit: nil,
+            onProgress: onProgress
+        )
+    }
+
+    /// Installs one skill as it is at `commit` rather than at the tip of its ref.
+    ///
+    /// `skiller install` needs this for a pinned skill that has since been moved or deleted
+    /// upstream: resolved at the tip, it would not be found, although the pinned commit still
+    /// has it. Moving the clone moves every skill sharing it, so with other skills already in
+    /// that clone this refuses unless `moveSharedClone` says otherwise.
+    public mutating func install(
+        ref: SkillRef,
+        as explicitName: String,
+        atCommit commit: String,
+        moveSharedClone: Bool,
+        onProgress: (@Sendable (Progress) -> Void)? = nil
+    ) async throws -> [InstallOutcome] {
+        let cloneKey = "\(ref.host)/\(ref.owner)/\(ref.repo)"
+        let sharers = workspace.lock.skills
+            .filter { $0.origin == .git && $0.cloneKey == cloneKey && $0.name != explicitName && $0.commit != commit }
+            .map(\.name)
+        if !sharers.isEmpty && !moveSharedClone {
+            throw InstallError.pinnedCommitNeedsSharedClone(
+                name: explicitName,
+                commit: git.shortCommit(commit),
+                sharers: sharers.sorted()
+            )
+        }
+        return try await install(
+            ref: ref,
+            as: explicitName,
+            group: nil,
+            forceUpdate: false,
+            fetchIfMissing: false,
+            atCommit: commit,
+            onProgress: onProgress
+        )
+    }
+
+    /// - Parameter fetchIfMissing: whether a skill missing from an existing clone triggers one
+    ///   fetch and a retry. The retry passes `false`, so a skill that is missing at the tip too
+    ///   fails instead of looping.
+    /// - Parameter atCommit: check this commit out before looking for the skill.
+    private mutating func install(
+        ref: SkillRef,
+        as explicitName: String?,
+        group: String?,
+        forceUpdate: Bool,
+        fetchIfMissing: Bool,
+        atCommit: String?,
+        onProgress: (@Sendable (Progress) -> Void)?
     ) async throws -> [InstallOutcome] {
         try await git.ensureAvailable()
         try workspace.layout.createDirectories()
@@ -133,8 +218,53 @@ public struct SkillInstaller: Sendable {
             )
         }
 
-        let commit = try await git.headCommit(in: repositoryDirectory)
+        var commit = try await git.headCommit(in: repositoryDirectory)
 
+        // Where to put the clone back if the skill turns out not to be at `atCommit` either:
+        // a failed install must not leave the other skills in this clone moved.
+        var headBeforePin: String?
+        if let atCommit, atCommit != commit {
+            if await git.hasLocalChanges(in: repositoryDirectory) {
+                throw RollbackError.localChanges(name: explicitName ?? ref.defaultInstallName, repository: ref.repoSlug)
+            }
+            guard await git.ensureCommit(atCommit, in: repositoryDirectory) else {
+                throw RollbackError.unreachable(name: explicitName ?? ref.defaultInstallName, commit: git.shortCommit(atCommit))
+            }
+            headBeforePin = commit
+            commit = try await git.headCommit(in: repositoryDirectory)
+        }
+        do {
+            return try await resolveAndFinish(
+                ref: ref,
+                explicitName: explicitName,
+                group: group,
+                forceUpdate: forceUpdate,
+                fetchIfMissing: fetchIfMissing,
+                commit: commit,
+                repositoryDirectory: repositoryDirectory,
+                alreadyCloned: alreadyCloned,
+                gitProgress: gitProgress,
+                onProgress: onProgress
+            )
+        } catch {
+            if let headBeforePin { await restoreClone(repositoryDirectory, to: headBeforePin, for: ref) }
+            throw error
+        }
+    }
+
+    /// Finds the requested skills in a clone that is where it should be, and records them.
+    private mutating func resolveAndFinish(
+        ref: SkillRef,
+        explicitName: String?,
+        group: String?,
+        forceUpdate: Bool,
+        fetchIfMissing: Bool,
+        commit: String,
+        repositoryDirectory: URL,
+        alreadyCloned: Bool,
+        gitProgress: (@Sendable (String) -> Void)?,
+        onProgress: (@Sendable (Progress) -> Void)?
+    ) async throws -> [InstallOutcome] {
         // A skill identified by its path needs no scan at all. That matters: on an aggregator
         // repository the scan parses the front matter of every SKILL.md in the clone, of which
         // there can be hundreds of thousands.
@@ -154,11 +284,56 @@ public struct SkillInstaller: Sendable {
 
         onProgress?(.scanning(repo: ref.repoSlug))
         let discovered = SkillDiscovery.discoverSkills(in: repositoryDirectory)
-        guard !discovered.isEmpty else { throw InstallError.noSkillsInRepository(ref.repoSlug) }
 
         let targets: [DiscoveredSkill]
         if let skillID = ref.skillID {
-            targets = [try SkillDiscovery.resolve(identifier: skillID, in: discovered, repoSlug: ref.repoSlug)]
+            do {
+                guard !discovered.isEmpty else { throw InstallError.noSkillsInRepository(ref.repoSlug) }
+                targets = [try SkillDiscovery.resolve(identifier: skillID, in: discovered, repoSlug: ref.repoSlug)]
+            } catch let notFound where alreadyCloned && !forceUpdate && fetchIfMissing {
+                // An existing clone is used as it is, so a skill pushed after it was made looks
+                // like it does not exist. Fetch once before saying so. The fetch moves the clone
+                // for every skill from this repository; `finishInstall` moves their lock entries
+                // with it, and a failed retry puts the clone back.
+                //
+                // The fetch ends in a hard reset, and nothing asked for one — unlike
+                // `sync --update`, a mistyped skill id is enough to get here. So uncommitted
+                // edits in the clone stop it, as they stop `sync`.
+                if await git.hasLocalChanges(in: repositoryDirectory) {
+                    throw InstallError.localChangesBlockFetch(notFound: "\(notFound)", repoSlug: ref.repoSlug)
+                }
+                onProgress?(.updating(repo: ref.repoSlug))
+                do {
+                    try await git.update(
+                        directory: repositoryDirectory,
+                        ref: ref.gitRef,
+                        depth: workspace.config.cloneDepth,
+                        onProgress: gitProgress
+                    )
+                } catch {
+                    throw InstallError.fetchFailedForMissingSkill(
+                        notFound: "\(notFound)",
+                        repoSlug: ref.repoSlug,
+                        reason: "\(error)"
+                    )
+                }
+                do {
+                    return try await install(
+                        ref: ref,
+                        as: explicitName,
+                        group: group,
+                        forceUpdate: false,
+                        fetchIfMissing: false,
+                        atCommit: nil,
+                        onProgress: onProgress
+                    )
+                } catch {
+                    await restoreClone(repositoryDirectory, to: commit, for: ref)
+                    throw error
+                }
+            }
+        } else if discovered.isEmpty {
+            throw InstallError.noSkillsInRepository(ref.repoSlug)
         } else if discovered.count == 1 {
             targets = discovered
         } else if explicitName != nil {
@@ -182,6 +357,15 @@ public struct SkillInstaller: Sendable {
             alreadyCloned: alreadyCloned,
             onProgress: onProgress
         )
+    }
+
+    /// Puts a clone back at `head` after a failed install moved it, so that the lock, which the
+    /// failure never got to update, is right again for every skill sharing the clone. Should
+    /// even that fail, the lock follows the clone instead: the two must agree either way.
+    private mutating func restoreClone(_ directory: URL, to head: String, for ref: SkillRef) async {
+        if await git.ensureCommit(head, in: directory) { return }
+        guard let current = try? await git.headCommit(in: directory) else { return }
+        try? workspace.updateLock { _ = $0.moveClone("\(ref.host)/\(ref.owner)/\(ref.repo)", to: current) }
     }
 
     /// Links the resolved skills into the workspace and records them, whichever way they were
@@ -244,7 +428,7 @@ public struct SkillInstaller: Sendable {
             onProgress?(.resolvingLicense(name: name))
             let license = LicenseResolver.resolve(
                 manifest: skill.manifest,
-                registry: registry.lookup(repo: ref.repoSlug, skillName: name),
+                registry: registry.lookup(ref: ref, skillName: name),
                 repositoryDirectory: repositoryDirectory
             )
 
@@ -279,6 +463,12 @@ public struct SkillInstaller: Sendable {
                 )
             )
         }
+
+        // The lock has to describe the clone: any other skill from this repository now sits at
+        // `commit` too, whether or not anything was fetched for it.
+        let cloneKey = "\(ref.host)/\(ref.owner)/\(ref.repo)"
+        let moved = updatedLock.moveClone(cloneKey, to: commit, except: Set(outcomes.map(\.name)))
+        for index in outcomes.indices { outcomes[index].alsoMoved = moved }
 
         try workspace.updateLock { $0 = updatedLock }
         return outcomes
@@ -415,8 +605,7 @@ public struct SkillInstaller: Sendable {
         }
 
         if prune, let entry, entry.origin == .git {
-            let key = "\(entry.host)/\(entry.owner)/\(entry.repo)"
-            if !workspace.lock.referencedRepos.contains(key) {
+            if !workspace.lock.referencedRepos.contains(entry.cloneKey) {
                 let directory = workspace.layout.repositoryDirectory(for: entry)
                 try? FileManager.default.removeItem(at: directory)
                 // Leave no empty <host>/<owner> shells behind.
@@ -434,6 +623,9 @@ public struct SkillInstaller: Sendable {
         public var cloned: [String] = []
         /// `name: <old short sha> → <new short sha>`
         public var updated: [String] = []
+        /// Lock entries moved onto the commit their clone actually sits at, or that the other
+        /// entries from the same repository agree on.
+        public var aligned: [String] = []
         public var relinked: [String] = []
         /// Licence information that was missing or has changed.
         public var relicensed: [String] = []
@@ -441,85 +633,72 @@ public struct SkillInstaller: Sendable {
         public var failures: [String] = []
 
         public var madeChanges: Bool {
-            !cloned.isEmpty || !updated.isEmpty || !relinked.isEmpty || !relicensed.isEmpty
+            !cloned.isEmpty || !updated.isEmpty || !aligned.isEmpty || !relinked.isEmpty
+                || !relicensed.isEmpty
         }
     }
 
     /// Brings the filesystem back in line with the lock file.
     ///
-    /// Without `update` this is reproduction: missing clones are fetched and checked out at
-    /// the locked commit, and links are repaired. With `update` each skill is moved to the tip
-    /// of its ref and the lock is rewritten.
+    /// Without `update` this is reproduction: missing clones are fetched, every clone is
+    /// checked out at its locked commit, and links are repaired. With `update` each clone is
+    /// moved to the tip of its ref and the lock is rewritten.
+    ///
+    /// Work happens per clone first and per skill second, because the commit belongs to the
+    /// clone: entries from one repository cannot sit at different commits, so they are
+    /// reconciled onto one before any of them is linked.
     public mutating func sync(update: Bool = false) async throws -> SyncReport {
         try await git.ensureAvailable()
         try workspace.layout.createDirectories()
 
         var report = SyncReport()
         var updatedLock = workspace.lock
+        /// The commit each clone's entries should record. A clone missing here failed and its
+        /// entries are left as they were; `nil` means it is usable but the lock stays as it is.
+        var cloneCommits: [String: String?] = [:]
+
+        for (key, entries) in workspace.lock.skillsByClone {
+            guard let first = entries.first else { continue }
+            let names = entries.map(\.name).joined(separator: ", ")
+            do {
+                cloneCommits[key] = try await syncClone(
+                    entries: entries,
+                    update: update,
+                    report: &report
+                )
+            } catch {
+                report.failures.append("\(names): \(first.repoSlug): \(error)")
+            }
+        }
 
         for entry in workspace.lock.skills {
             do {
                 var entry = entry
 
                 if entry.origin == .git {
+                    guard let recorded = cloneCommits[entry.cloneKey] else { continue }
+                    let commit = recorded ?? entry.commit
                     let repositoryDirectory = workspace.layout.repositoryDirectory(for: entry)
 
-                    if !git.isRepository(repositoryDirectory) {
-                        guard let cloneURL = entry.ref.cloneURL else {
-                            throw InstallError.noSkillsInRepository(entry.repoSlug)
-                        }
-                        try await git.clone(
-                            from: cloneURL,
-                            into: repositoryDirectory,
-                            ref: entry.gitRef,
-                            depth: workspace.config.cloneDepth
-                        )
-                        report.cloned.append("\(entry.name) ← \(entry.repoSlug)")
-                        if !update, !entry.commit.isEmpty {
-                            let restored = await git.ensureCommit(entry.commit, in: repositoryDirectory)
-                            if !restored {
-                                report.failures.append(
-                                    "\(entry.name): commit \(git.shortCommit(entry.commit)) is unreachable — using \(entry.gitRef ?? "the default branch") instead"
-                                )
-                                entry.commit = try await git.headCommit(in: repositoryDirectory)
-                            }
-                        }
-                    }
-
-                    if update {
-                        if await git.hasLocalChanges(in: repositoryDirectory) {
-                            report.failures.append(
-                                "\(entry.name): \(entry.repoSlug) has uncommitted changes — skipped"
-                            )
-                        } else {
-                            // Measured against the locked commit, not HEAD: skills sharing a
-                            // clone are visited one after another, and only the first sees HEAD
-                            // move. The rest still changed and still need a way back.
-                            let head = try await git.headCommit(in: repositoryDirectory)
-                            let before = entry.commit.isEmpty ? head : entry.commit
-                            try await git.update(
-                                directory: repositoryDirectory,
-                                ref: entry.gitRef,
-                                depth: workspace.config.cloneDepth
-                            )
-                            let after = try await git.headCommit(in: repositoryDirectory)
-                            entry.previousCommit = Self.previousCommit(locked: entry, movingTo: after)
-                            entry.commit = after
-                            if before != after {
-                                report.updated.append(
-                                    "\(entry.name): \(git.shortCommit(before)) → \(git.shortCommit(after))"
-                                )
-                            } else {
-                                report.unchanged.append(entry.name)
-                            }
-                        }
+                    if entry.commit != commit {
+                        // Measured against the locked commit, not HEAD: only the first entry
+                        // of a clone sees HEAD move, but every one of them changed and still
+                        // needs a way back.
+                        let line = "\(entry.name): \(entry.commit.isEmpty ? "—" : git.shortCommit(entry.commit)) → \(git.shortCommit(commit))"
+                        if update { report.updated.append(line) } else { report.aligned.append(line) }
+                        entry.previousCommit = Self.previousCommit(locked: entry, movingTo: commit)
+                        entry.commit = commit
+                    } else if update {
+                        report.unchanged.append(entry.name)
                     }
 
                     let skillDirectory = workspace.layout.skillDirectory(for: entry)
                     guard Workspace.isDirectory(skillDirectory) else {
                         report.failures.append(
-                            "\(entry.name): '\(entry.skillPath)' is missing from \(entry.repoSlug) at this commit"
+                            "\(entry.name): '\(entry.skillPath)' is missing from \(entry.repoSlug) at \(git.shortCommit(commit))"
                         )
+                        // Still record the commit: the lock describes the clone, broken or not.
+                        updatedLock.upsert(entry)
                         continue
                     }
 
@@ -539,7 +718,7 @@ public struct SkillInstaller: Sendable {
 
                     let license = LicenseResolver.resolve(
                         manifest: manifest,
-                        registry: registry.lookup(repo: entry.repoSlug, skillName: entry.name),
+                        registry: registry.lookup(ref: entry.ref, skillName: entry.name),
                         repositoryDirectory: repositoryDirectory
                     )
                     if entry.license != license.license || entry.distribution != license.distribution {
@@ -597,6 +776,91 @@ public struct SkillInstaller: Sendable {
         return report
     }
 
+    /// Clones, updates or checks out one repository for `sync`.
+    ///
+    /// - Returns: the commit the clone ends up at, which every entry sharing it must record, or
+    ///   `nil` when the clone was deliberately left alone and the lock should keep its commits.
+    private func syncClone(
+        entries: [LockedSkill],
+        update: Bool,
+        report: inout SyncReport
+    ) async throws -> String? {
+        let first = entries[0]
+        let names = entries.map(\.name).joined(separator: ", ")
+        let repositoryDirectory = workspace.layout.repositoryDirectory(for: first)
+
+        var freshlyCloned = false
+        if !git.isRepository(repositoryDirectory) {
+            guard let cloneURL = first.ref.cloneURL else {
+                throw InstallError.noSkillsInRepository(first.repoSlug)
+            }
+            try await git.clone(
+                from: cloneURL,
+                into: repositoryDirectory,
+                ref: first.gitRef,
+                depth: workspace.config.cloneDepth
+            )
+            freshlyCloned = true
+            report.cloned.append("\(names) ← \(first.repoSlug)")
+        }
+
+        let head = try await git.headCommit(in: repositoryDirectory)
+
+        if update {
+            if !freshlyCloned, await git.hasLocalChanges(in: repositoryDirectory) {
+                report.failures.append("\(names): \(first.repoSlug) has uncommitted changes — skipped")
+                return nil
+            }
+            try await git.update(
+                directory: repositoryDirectory,
+                ref: first.gitRef,
+                depth: workspace.config.cloneDepth
+            )
+            return try await git.headCommit(in: repositoryDirectory)
+        }
+
+        guard let target = await reconciledCommit(of: entries, in: repositoryDirectory) else {
+            return head
+        }
+        guard target != head else { return head }
+
+        if await git.hasLocalChanges(in: repositoryDirectory) {
+            report.failures.append(
+                "\(names): \(first.repoSlug) has uncommitted changes — not checking out \(git.shortCommit(target))"
+            )
+            return nil
+        }
+        guard await git.ensureCommit(target, in: repositoryDirectory) else {
+            report.failures.append(
+                "\(names): commit \(git.shortCommit(target)) is unreachable — using \(first.gitRef ?? "the default branch") instead"
+            )
+            return head
+        }
+        return target
+    }
+
+    /// The one commit a set of entries sharing a clone should be at.
+    ///
+    /// When they disagree — a lock written before the commit was treated as the clone's — the
+    /// newest one wins: an entry is only ever added or moved forward, so the newest commit is
+    /// the one that has every skill in it. Picking by lock order instead would make the result
+    /// depend on how entries happen to sort, and leave later skills missing.
+    private func reconciledCommit(of entries: [LockedSkill], in directory: URL) async -> String? {
+        var commits: [String] = []
+        for entry in entries where !entry.commit.isEmpty && !commits.contains(entry.commit) {
+            commits.append(entry.commit)
+        }
+        guard commits.count > 1 else { return commits.first }
+
+        var newest: (commit: String, date: Date)?
+        for commit in commits {
+            guard await git.fetchCommit(commit, in: directory),
+                  let date = await git.commitDate(commit, in: directory) else { continue }
+            if newest == nil || date > newest!.date { newest = (commit, date) }
+        }
+        return newest?.commit ?? commits.first
+    }
+
     // MARK: - Rollback
 
     public struct RollbackOutcome: Sendable {
@@ -627,13 +891,13 @@ public struct SkillInstaller: Sendable {
                 """
             case .localChanges(let name, let repository):
                 """
-                Not rolling back '\(name)': \(repository) has uncommitted changes, which a checkout \
-                would mix with the old commit. Discard them with `git -C <clone> restore .` first.
+                Not moving '\(name)' to another commit: \(repository) has uncommitted changes, which \
+                a checkout would mix with the other commit. Discard them with `git -C <clone> restore .` first.
                 """
             case .unreachable(let name, let commit):
                 "'\(name)': commit \(commit) can no longer be fetched — it may have been force-pushed away."
             case .missingAtCommit(let name, let skillPath, let commit):
-                "'\(name)': '\(skillPath)' does not exist at \(commit), so rolling back would break it. Nothing was changed."
+                "'\(name)': '\(skillPath)' does not exist at \(commit), so moving there would break it. Nothing was changed."
             }
         }
     }
@@ -653,6 +917,37 @@ public struct SkillInstaller: Sendable {
             throw RollbackError.noPreviousCommit(name: name)
         }
 
+        let moved = try await moveClone(of: entry, to: target)
+        return RollbackOutcome(
+            name: name,
+            from: entry.commit,
+            to: target,
+            alsoMoved: moved.filter { $0 != name }
+        )
+    }
+
+    /// Checks out `commit` for an installed skill — and with it every skill sharing its clone.
+    ///
+    /// `skiller install` uses this to honour a project's pinned commit. Unlike `rollback` the
+    /// target is given, not taken from the lock.
+    ///
+    /// - Returns: the names of every lock entry that moved, including `name`.
+    @discardableResult
+    public mutating func checkout(name: String, commit: String) async throws -> [String] {
+        guard let entry = workspace.lock[name] else {
+            throw InstallError.notInstalled(name: name)
+        }
+        guard entry.origin == .git else {
+            throw RollbackError.localSkill(name: name)
+        }
+        guard entry.commit != commit else { return [] }
+        return try await moveClone(of: entry, to: commit)
+    }
+
+    /// Moves the clone behind `entry` to `target` and records that for every entry sharing it.
+    /// Refuses, and leaves the clone where it was, when that would lose edits or break `entry`.
+    private mutating func moveClone(of entry: LockedSkill, to target: String) async throws -> [String] {
+        let name = entry.name
         try await git.ensureAvailable()
         let repositoryDirectory = workspace.layout.repositoryDirectory(for: entry)
         if git.isRepository(repositoryDirectory) {
@@ -693,24 +988,11 @@ public struct SkillInstaller: Sendable {
         }
 
         // Every skill in this clone now sits at `target`; the lock has to agree for all of them.
-        let siblings = workspace.lock.skills.filter {
-            $0.origin == .git && $0.name != name
-                && LinkManager.samePath(workspace.layout.repositoryDirectory(for: $0), repositoryDirectory)
-        }
+        var moved: [String] = []
         try workspace.updateLock { lock in
-            for var skill in [entry] + siblings where skill.commit != target {
-                skill.previousCommit = skill.commit
-                skill.commit = target
-                lock.upsert(skill)
-            }
+            moved = lock.moveClone(entry.cloneKey, to: target)
         }
-
-        return RollbackOutcome(
-            name: name,
-            from: entry.commit,
-            to: target,
-            alsoMoved: siblings.filter { $0.commit != target }.map(\.name)
-        )
+        return moved
     }
 
     // MARK: - Adoption

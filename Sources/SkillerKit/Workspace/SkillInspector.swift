@@ -73,7 +73,7 @@ public struct SkillInspector: Sendable {
             throw InspectionError.notFound(argument)
         }
         let name = ref.defaultInstallName
-        let record = registry.lookup(repo: ref.repoSlug, skillName: name)
+        let record = registry.lookup(ref: ref, skillName: name)
         guard record != nil || ref.skillID != nil else {
             throw InspectionError.notFound(argument)
         }
@@ -103,7 +103,7 @@ public struct SkillInspector: Sendable {
 
         var record: RegistryRecord?
         if let locked, locked.origin == .git {
-            record = registry.lookup(repo: locked.repoSlug, skillName: name)
+            record = registry.lookup(ref: locked.ref, skillName: name)
         }
 
         return SkillDetails(

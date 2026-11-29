@@ -80,7 +80,25 @@ removing one requires `--prune`.
 sync, adopt. Everything routes through it so the lock file cannot drift from the filesystem.
 `WorkspaceDoctor` is strictly read-only and never repairs; `sync` is what repairs.
 `ProjectApplier` is the one exception: it writes outside the workspace, into a project's
-`.claude/skills/`, and touches no workspace state at all.
+`.claude/skills/`, `.agents/` and `.gitignore`, and touches no workspace state at all (it reads
+the lock to record sources). `ProjectInstaller` (`skiller install`) is the reverse direction
+and asks `SkillInstaller` for any workspace change it needs.
+
+**The commit belongs to the clone, not the skill.** Every skill from one repository is a path
+into the same working tree, so any operation that moves a clone must move every lock entry
+sharing it (`LockFile.moveClone`). `sync` therefore works per clone first (`skillsByClone`),
+then per skill; entries that disagree — lock files from before this rule — are reconciled
+onto the newest commit by date, because a shallow clone has no history for ancestry checks.
+
+### Sharing with a project's team
+
+A project's `.agents/skills.json` (`ProjectManifest`) records skills per mode: `vendor`
+(content copied to `.agents/skills/<name>/`, relative checked-in link, `SkillSnapshot` hash to
+detect edits), `link` (source + commit only; `skiller install` or the generated
+`scripts/install-skills.sh` restores the link), `local` (the project's own skill, only linked).
+Machine-local links are listed in a `# >>> skiller` block in `.gitignore`; `apply` owns that
+block and nothing else. A manifest that fails to parse throws rather than reading as empty,
+since writing it back would wipe the project's record.
 
 ### Flattening groups into a project
 
@@ -99,6 +117,11 @@ wins" on a collision is stable rather than filesystem luck.
 resolved commit, groups, licence. `LockedSkill.init(from:)` decodes every field optionally so
 older lock files keep loading; `WorkspaceConfig.migrate()` version-bumps a config and adopts
 sources added since it was written.
+
+`SkillRef` accepts any host. A dot in the first slug component means a host
+(`codeberg.org/o/r`), which is safe because GitHub owner names cannot contain one; it is also
+how the manifest spells sources. The registry index is GitHub-only, so `lookup(ref:)` skips
+other hosts rather than lending them a same-named GitHub repo's licence.
 
 Workspace resolution order (`Workspace.resolveRoot`): `--workspace` → `$AGENTIC_WORKSPACE` →
 nearest ancestor containing `.skiller/`.

@@ -45,6 +45,13 @@ public struct RegistryShardIndex: SkillRegistry {
     ///
     /// Returns `nil` when there is no local index — metadata is a bonus here, not a
     /// precondition, so this never throws for a missing cache.
+    /// The registry only indexes GitHub, so a repository elsewhere is never looked up — an
+    /// `owner/repo` that happens to exist on GitHub too would otherwise lend it a licence.
+    public func lookup(ref: SkillRef, skillName: String) -> RegistryRecord? {
+        guard ref.isOnGitHub else { return nil }
+        return lookup(repo: ref.repoSlug, skillName: skillName)
+    }
+
     public func lookup(repo: String, skillName: String) -> RegistryRecord? {
         guard cache.exists, let data = try? cache.loadRaw() else { return nil }
 

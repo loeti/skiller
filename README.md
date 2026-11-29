@@ -62,16 +62,34 @@ skiller init "$AGENTIC_WORKSPACE"
 | `link <gruppe> <name>…` | Skill — oder eine andere Gruppe — in eine Gruppe legen |
 | `unlink <gruppe> <name>…` | Aus der Gruppe entfernen, Install bleibt |
 | `apply <gruppe>…` | Gruppen flach nach `.claude/skills/` des aktuellen Projekts legen |
+| `apply --pin` / `--vendor` | Zusätzlich im Projekt-Manifest `.agents/skills.json` festhalten |
+| `install` | Skills eines Projekts aus `.agents/skills.json` wiederherstellen |
 | `list` / `list --groups` | Installierte Skills bzw. Gruppenbaum |
 | `info <name\|ref>` | Details zu einem Skill — installiert oder noch nicht |
 | `sync` / `sync --update` | Lockfile → Ist-Zustand, bzw. auf neuen Commit ziehen |
+| `rollback <name>` | Letztes Update eines Skills rückgängig machen |
 | `remove <name> [--prune]` | Install + alle Gruppen-Links weg; `--prune` löscht auch den Clone |
 | `adopt [pfad…]` | Bestehende echte Verzeichnisse unter `skills/` übernehmen |
-| `doctor` | Meldet Inkonsistenzen, ändert nie etwas |
+| `doctor` | Meldet Inkonsistenzen in Workspace und Projekt, ändert nie etwas |
 
 Referenzformen für `add`: `owner/repo`, `owner/repo/skill-id`, `owner/repo/skill@ref`,
 `https://github.com/owner/repo/tree/main/skills/x`, `git@github.com:owner/repo.git`, oder die
 Nummer einer Zeile aus der letzten Suche.
+
+Andere Hosts gehen über ihre URL oder ein Host-Präfix:
+`https://codeberg.org/owner/repo/src/branch/main/skills/x` (Forgejo, Gitea),
+`https://gitlab.com/owner/repo/-/tree/main/skills/x` (GitLab), `git@codeberg.org:owner/repo.git`,
+`ssh://git@host/owner/repo.git` oder `codeberg.org/owner/repo/skills/x`. Geklont wird über
+`https://<host>/<owner>/<repo>.git`; wer SSH braucht, leitet das per `git config
+url.<ssh>.insteadOf` um. Projekte in verschachtelten GitLab-Gruppen werden noch nicht
+unterstützt. Die Suche bleibt bei GitHub und den Registries.
+
+Skills aus einem Repo teilen sich einen Clone und damit einen Commit. Bewegt `add` den Clone —
+mit `--update`, oder weil ein frisch gepushter Skill im bestehenden Clone noch fehlt und
+`add` deshalb einmal nachlädt —, ziehen die Lockfile-Einträge aller Skills aus diesem Repo
+mit. `sync` checkt jeden Clone auf den gelockten Commit aus; widersprechen sich Einträge eines
+Repos (Lockfiles älterer Versionen), gewinnt der neueste. `doctor` meldet beides
+(`inconsistentRepositoryCommit`, `commitMismatch`).
 
 `owner/repo` ohne Skill-ID installiert **alle** Skills des Repos.
 
@@ -138,9 +156,58 @@ Drei Entscheidungen dahinter:
 Ohne `--clean` bleiben Links aus einem früheren `apply` bestehen; sie werden am Ende
 aufgezählt, damit ein Projekt bewusst mehrere Gruppensätze führen kann.
 
-`.claude/` wird in `.gitignore` eingetragen, sofern noch keine Zeile das abdeckt — das
-Verzeichnis enthält nur Verweise auf einen maschinenlokalen Workspace. Fehlt die Datei und ist
-das Verzeichnis kein Git-Repository, passiert nichts; `--no-gitignore` schaltet es ganz ab.
+Die Links zeigen in einen maschinenlokalen Workspace und kommen deshalb in `.gitignore` —
+einzeln, in einem eigenen Block:
+
+```
+# >>> skiller
+.claude/skills/swift-concurrency
+.claude/skills/swiftui-expert
+# <<< skiller
+```
+
+`apply` und `--clean` pflegen nur diesen Block; alles ausserhalb bleibt unangetastet, und der
+Rest von `.claude/` (`settings.json`, bewusst eingecheckte Skills) lässt sich weiter
+versionieren. Eine `.claude/`-Zeile älterer Versionen wird ersetzt, wenn `.claude/` nur
+Skill-Links enthält; liegt dort mehr, bleibt sie stehen und `apply` weist darauf hin. Fehlt
+die Datei und ist das Verzeichnis kein Git-Repository, passiert nichts; `--no-gitignore`
+schaltet es ganz ab.
+
+## Mit dem Team teilen
+
+Absolute Links in den eigenen Workspace helfen niemandem sonst. Das eingecheckte Manifest
+`.agents/skills.json` hält pro Skill fest, wie er ins Projekt kommt:
+
+```json
+{
+  "skills": {
+    "swiftui-expert": { "mode": "vendor", "source": "github.com/owner/repo/skills/swiftui-expert", "commit": "a1b2c3d…", "hash": "sha256:…" },
+    "swift-testing":  { "mode": "link",   "source": "github.com/owner/repo/swift-testing-expert", "commit": "e4f5a6b…" },
+    "app-metadata":   { "mode": "local" }
+  },
+  "version": 1
+}
+```
+
+- **`vendor`** (`skiller apply --vendor <gruppe>`): Der Skill wird nach
+  `.agents/skills/<name>/` kopiert und eingecheckt, `.claude/skills/<name>` ist ein relativer,
+  ebenfalls eingecheckter Link. Nach `git clone` funktioniert alles ohne Tool — Claude Code,
+  Codex, wer auch immer. Eine von Hand geänderte Kopie überschreibt `apply` nicht; `doctor`
+  meldet sie (`vendorModified`).
+- **`link`** (`skiller apply --pin <gruppe>`): Eingecheckt wird nur der Manifest-Eintrag mit dem
+  Commit; die Links bleiben lokal und ignoriert. `skiller install` stellt den Zustand her,
+  ohne skiller tut das das generierte `scripts/install-skills.sh` (git, jq, ln).
+- **`local`**: Der Skill gehört dem Repo und liegt in `.agents/skills/`. skiller verlinkt ihn
+  nur nach `.claude/skills/`. Einträge dieser Art schreibt man von Hand; `install` weist auf
+  Verzeichnisse in `.agents/skills/` hin, die im Manifest fehlen.
+
+`--vendor` verteilt einen Skill im Projekt-Repo weiter. Skills mit `⚠ licence?` lehnt es
+deshalb ab, solange nicht `--allow-unknown-licence` dabei ist.
+
+`skiller install` holt fehlende gepinnte Skills in den eigenen Workspace und checkt den
+gepinnten Commit aus — aber nur, wenn der Clone allein diesem Skill dient. Ein geteilter Clone
+bedient auch andere Projekte; dort meldet `install` die Abweichung, und `--checkout` bewegt
+ihn trotzdem.
 
 ## Migration bestehender Verzeichnisse
 

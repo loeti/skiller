@@ -7,7 +7,7 @@ struct Skiller: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "skiller",
         abstract: "Find agent skills, check them out locally, and group them with symlinks.",
-        version: "0.2.2",
+        version: "0.2.3",
         subcommands: [
             InitCommand.self,
             SearchCommand.self,
@@ -16,6 +16,7 @@ struct Skiller: AsyncParsableCommand {
             LinkCommand.self,
             UnlinkCommand.self,
             ApplyCommand.self,
+            InstallCommand.self,
             ListCommand.self,
             InfoCommand.self,
             RemoveCommand.self,
