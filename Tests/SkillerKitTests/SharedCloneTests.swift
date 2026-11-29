@@ -72,6 +72,37 @@ struct SharedCloneTests {
         #expect(installer.workspace.lock["alpha"]?.commit == first)
         #expect(try fixture.content(of: "alpha") == "edited\n")
     }
+
+    @Test("doctor reports entries of one clone that record different commits")
+    func doctorReportsInconsistentCommits() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        let first = try await fixture.setUp()
+        let second = try await fixture.commitNewSkill("beta")
+        try await fixture.lockStale(beta: second, cloneAt: first)
+
+        let issues = await WorkspaceDoctor.diagnose(try Workspace(root: fixture.workspace.root))
+        let kinds = issues.map(\.kind)
+        #expect(kinds.contains(.inconsistentRepositoryCommit))
+        #expect(!kinds.contains(.commitMismatch))
+
+        var installer = try fixture.installer()
+        _ = try await installer.sync()
+        let after = await WorkspaceDoctor.diagnose(try Workspace(root: fixture.workspace.root))
+        #expect(!after.contains { $0.kind == .inconsistentRepositoryCommit || $0.kind == .commitMismatch })
+    }
+
+    @Test("doctor reports a clone that is not at the locked commit")
+    func doctorReportsCommitMismatch() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        _ = try await fixture.setUp()
+        try await fixture.commitUpstream(version: "v2")
+        _ = try await fixture.git(["pull", "--quiet"], in: fixture.clone)
+
+        let issues = await WorkspaceDoctor.diagnose(try Workspace(root: fixture.workspace.root))
+        let mismatch = issues.first { $0.kind == .commitMismatch }
+        #expect(mismatch?.detail.contains("alpha") == true)
+        #expect(mismatch?.isRepairableBySync == true)
+    }
 }
 
 extension RollbackTests.Fixture {

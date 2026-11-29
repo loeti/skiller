@@ -77,7 +77,8 @@ Nummer einer Zeile aus der letzten Suche.
 Skills aus einem Repo teilen sich einen Clone und damit einen Commit. Bewegt `add` den Clone —
 mit `--update` —, ziehen die Lockfile-Einträge aller Skills aus diesem Repo
 mit. `sync` checkt jeden Clone auf den gelockten Commit aus; widersprechen sich Einträge eines
-Repos (Lockfiles älterer Versionen), gewinnt der neueste.
+Repos (Lockfiles älterer Versionen), gewinnt der neueste. `doctor` meldet beides
+(`inconsistentRepositoryCommit`, `commitMismatch`).
 
 `owner/repo` ohne Skill-ID installiert **alle** Skills des Repos.
 

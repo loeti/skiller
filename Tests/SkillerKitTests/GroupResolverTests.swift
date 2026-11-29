@@ -292,14 +292,14 @@ struct GroupResolverTests {
     }
 
     @Test("doctor does not mistake a group link for a broken skill link")
-    func doctorAcceptsGroupLinks() throws {
+    func doctorAcceptsGroupLinks() async throws {
         let fixture = try Fixture()
         try fixture.install("s")
         try fixture.link("s", into: "swift")
         try fixture.makeGroup("ios")
         try fixture.linkGroup("swift", into: "ios")
 
-        let issues = WorkspaceDoctor.diagnose(fixture.workspace)
+        let issues = await WorkspaceDoctor.diagnose(fixture.workspace)
         #expect(!issues.contains { $0.path == "skills/ios/swift" })
     }
 

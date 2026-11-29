@@ -50,7 +50,7 @@ struct DoctorCommand: AsyncParsableCommand {
 
     func run() async throws {
         let workspace = try workspaceOptions.resolve()
-        let issues = WorkspaceDoctor.diagnose(workspace)
+        let issues = await WorkspaceDoctor.diagnose(workspace)
 
         if output.json {
             struct Row: Encodable {
