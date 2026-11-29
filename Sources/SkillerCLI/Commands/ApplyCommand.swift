@@ -17,6 +17,10 @@ struct ApplyCommand: AsyncParsableCommand {
 
             Links are left alone unless they are ours: anything else in .claude/skills/ \
             survives, and --clean only ever removes symlinks, never real directories.
+
+            The links are listed in a block in .gitignore between '# >>> skiller' and \
+            '# <<< skiller'. apply rewrites that block and nothing else, so the rest of \
+            .claude/ can still be versioned.
             """
     )
 
@@ -132,14 +136,26 @@ struct ApplyCommand: AsyncParsableCommand {
             )
         }
 
+        let would = dryRun ? "would " : ""
         switch outcome.gitignore {
         case .created:
-            print(dryRun ? "would create .gitignore with '.claude/'" : "created .gitignore with '.claude/'")
-        case .appended:
-            print(dryRun ? "would add '.claude/' to .gitignore" : "added '.claude/' to .gitignore")
+            print("\(dryRun ? "would create" : "created") .gitignore with the skiller block")
+        case .updated:
+            print("\(dryRun ? "would update" : "updated") the skiller block in .gitignore")
         case .skippedNoRepository:
             print("no .gitignore and no git repository here — left alone")
-        case .alreadyCovered, .disabled:
+        case .unchanged, .disabled:
+            break
+        }
+        switch outcome.legacyGitignoreEntry {
+        case .migrated:
+            print("\(would)\(dryRun ? "replace" : "replaced") '.claude/' in .gitignore — only the links are ignored now")
+        case .kept:
+            print(
+                "note: a line in .gitignore still ignores all of .claude/. Remove it if an older "
+                    + "skiller added it and you want to version the rest of .claude/."
+            )
+        case .none:
             break
         }
 

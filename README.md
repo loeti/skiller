@@ -154,9 +154,22 @@ Drei Entscheidungen dahinter:
 Ohne `--clean` bleiben Links aus einem früheren `apply` bestehen; sie werden am Ende
 aufgezählt, damit ein Projekt bewusst mehrere Gruppensätze führen kann.
 
-`.claude/` wird in `.gitignore` eingetragen, sofern noch keine Zeile das abdeckt — das
-Verzeichnis enthält nur Verweise auf einen maschinenlokalen Workspace. Fehlt die Datei und ist
-das Verzeichnis kein Git-Repository, passiert nichts; `--no-gitignore` schaltet es ganz ab.
+Die Links zeigen in einen maschinenlokalen Workspace und kommen deshalb in `.gitignore` —
+einzeln, in einem eigenen Block:
+
+```
+# >>> skiller
+.claude/skills/swift-concurrency
+.claude/skills/swiftui-expert
+# <<< skiller
+```
+
+`apply` und `--clean` pflegen nur diesen Block; alles ausserhalb bleibt unangetastet, und der
+Rest von `.claude/` (`settings.json`, bewusst eingecheckte Skills) lässt sich weiter
+versionieren. Eine `.claude/`-Zeile älterer Versionen wird ersetzt, wenn `.claude/` nur
+Skill-Links enthält; liegt dort mehr, bleibt sie stehen und `apply` weist darauf hin. Fehlt
+die Datei und ist das Verzeichnis kein Git-Repository, passiert nichts; `--no-gitignore`
+schaltet es ganz ab.
 
 ## Migration bestehender Verzeichnisse
 

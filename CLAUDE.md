@@ -80,7 +80,7 @@ removing one requires `--prune`.
 sync, adopt. Everything routes through it so the lock file cannot drift from the filesystem.
 `WorkspaceDoctor` is strictly read-only and never repairs; `sync` is what repairs.
 `ProjectApplier` is the one exception: it writes outside the workspace, into a project's
-`.claude/skills/`, and touches no workspace state at all.
+`.claude/skills/` and `.gitignore`, and touches no workspace state at all.
 
 **The commit belongs to the clone, not the skill.** Every skill from one repository is a path
 into the same working tree, so any operation that moves a clone must move every lock entry
