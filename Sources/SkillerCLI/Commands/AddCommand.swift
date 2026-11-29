@@ -79,6 +79,13 @@ struct AddCommand: AsyncParsableCommand {
             print("")
             print("\(outcomes.count) skills installed from \(skillRef.repoSlug).")
         }
+        if let first = outcomes.first, !first.alsoMoved.isEmpty {
+            print("")
+            print(
+                "Also moved to \(first.commit.prefix(7)), sharing the clone of \(skillRef.repoSlug): "
+                    + first.alsoMoved.sorted().joined(separator: ", ")
+            )
+        }
     }
 }
 

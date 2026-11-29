@@ -25,6 +25,7 @@ struct SyncCommand: AsyncParsableCommand {
 
         for line in report.cloned { print("cloned    \(line)") }
         for line in report.updated { print("updated   \(line)") }
+        for line in report.aligned { print("aligned   \(line)") }
         for line in report.relinked { print("relinked  \(line)") }
         for line in report.relicensed { print("licence   \(line)") }
         for line in report.failures { print("failed    \(line)") }

@@ -65,6 +65,7 @@ skiller init "$AGENTIC_WORKSPACE"
 | `list` / `list --groups` | Installierte Skills bzw. Gruppenbaum |
 | `info <name\|ref>` | Details zu einem Skill — installiert oder noch nicht |
 | `sync` / `sync --update` | Lockfile → Ist-Zustand, bzw. auf neuen Commit ziehen |
+| `rollback <name>` | Letztes Update eines Skills rückgängig machen |
 | `remove <name> [--prune]` | Install + alle Gruppen-Links weg; `--prune` löscht auch den Clone |
 | `adopt [pfad…]` | Bestehende echte Verzeichnisse unter `skills/` übernehmen |
 | `doctor` | Meldet Inkonsistenzen, ändert nie etwas |
@@ -72,6 +73,11 @@ skiller init "$AGENTIC_WORKSPACE"
 Referenzformen für `add`: `owner/repo`, `owner/repo/skill-id`, `owner/repo/skill@ref`,
 `https://github.com/owner/repo/tree/main/skills/x`, `git@github.com:owner/repo.git`, oder die
 Nummer einer Zeile aus der letzten Suche.
+
+Skills aus einem Repo teilen sich einen Clone und damit einen Commit. Bewegt `add` den Clone —
+mit `--update` —, ziehen die Lockfile-Einträge aller Skills aus diesem Repo
+mit. `sync` checkt jeden Clone auf den gelockten Commit aus; widersprechen sich Einträge eines
+Repos (Lockfiles älterer Versionen), gewinnt der neueste.
 
 `owner/repo` ohne Skill-ID installiert **alle** Skills des Repos.
 

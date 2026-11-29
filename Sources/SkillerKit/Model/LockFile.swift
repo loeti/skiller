@@ -31,7 +31,37 @@ public struct LockFile: Codable, Sendable, Equatable {
 
     /// Repositories still referenced by at least one skill.
     public var referencedRepos: Set<String> {
-        Set(skills.filter { $0.origin == .git }.map { "\($0.host)/\($0.owner)/\($0.repo)" })
+        Set(skills.filter { $0.origin == .git }.map(\.cloneKey))
+    }
+
+    /// Git entries grouped by the clone they share, in lock order.
+    ///
+    /// The commit is a property of the clone, not of the skill: every skill from one
+    /// repository is a path into the same working tree, so they can only ever sit at one commit.
+    public var skillsByClone: [(key: String, skills: [LockedSkill])] {
+        var order: [String] = []
+        var groups: [String: [LockedSkill]] = [:]
+        for skill in skills where skill.origin == .git {
+            if groups[skill.cloneKey] == nil { order.append(skill.cloneKey) }
+            groups[skill.cloneKey, default: []].append(skill)
+        }
+        return order.map { ($0, groups[$0] ?? []) }
+    }
+
+    /// Moves every entry sharing `cloneKey` to `commit`, recording where each came from.
+    ///
+    /// - Returns: the names of the entries that actually moved.
+    @discardableResult
+    public mutating func moveClone(_ cloneKey: String, to commit: String, except excluded: Set<String> = []) -> [String] {
+        var moved: [String] = []
+        for var skill in skills where skill.origin == .git && skill.cloneKey == cloneKey
+            && !excluded.contains(skill.name) && skill.commit != commit {
+            skill.previousCommit = skill.commit.isEmpty ? skill.previousCommit : skill.commit
+            skill.commit = commit
+            upsert(skill)
+            moved.append(skill.name)
+        }
+        return moved
     }
 }
 
@@ -147,6 +177,9 @@ public struct LockedSkill: Codable, Sendable, Equatable {
     public var ref: SkillRef {
         SkillRef(host: host, owner: owner, repo: repo, skillID: skillPath, gitRef: gitRef)
     }
+
+    /// `<host>/<owner>/<repo>` — identifies the clone under `downloads/`.
+    public var cloneKey: String { "\(host)/\(owner)/\(repo)" }
 
     public var repoSlug: String {
         origin == .local ? "(local)" : "\(owner)/\(repo)"

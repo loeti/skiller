@@ -1,0 +1,117 @@
+import Foundation
+import Testing
+
+@testable import SkillerKit
+
+@Suite("Skills sharing one clone")
+struct SharedCloneTests {
+    typealias Fixture = RollbackTests.Fixture
+
+    @Test("adding a skill with --update moves every other skill from that clone along")
+    func updateMovesSiblings() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        let first = try await fixture.setUp()
+        let second = try await fixture.commitNewSkill("beta")
+
+        var installer = try fixture.installer()
+        let outcomes = try await installer.install(ref: fixture.ref("beta"), forceUpdate: true)
+
+        #expect(outcomes.first?.alsoMoved == ["alpha"])
+        #expect(installer.workspace.lock["beta"]?.commit == second)
+        #expect(installer.workspace.lock["alpha"]?.commit == second)
+        #expect(installer.workspace.lock["alpha"]?.previousCommit == first)
+    }
+
+    @Test("sync puts a clone on the newest commit its entries disagree on, whatever their order")
+    func syncReconcilesDisagreeingEntries() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        let first = try await fixture.setUp()
+        let second = try await fixture.commitNewSkill("beta")
+        try await fixture.lockStale(beta: second, cloneAt: first)
+
+        var installer = try fixture.installer()
+        let report = try await installer.sync()
+
+        #expect(report.failures.isEmpty, "\(report.failures)")
+        #expect(try await fixture.head() == second)
+        #expect(installer.workspace.lock["alpha"]?.commit == second)
+        #expect(installer.workspace.lock["beta"]?.commit == second)
+        #expect(report.aligned.contains { $0.hasPrefix("alpha:") })
+    }
+
+    @Test("sync restores the locked commit when the clone has drifted")
+    func syncRestoresLockedCommit() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        let first = try await fixture.setUp()
+        try await fixture.commitUpstream(version: "v2")
+        _ = try await fixture.git(["pull", "--quiet"], in: fixture.clone)
+
+        var installer = try fixture.installer()
+        _ = try await installer.sync()
+
+        #expect(try await fixture.head() == first)
+        #expect(try fixture.content(of: "alpha").contains("v1"))
+    }
+
+    @Test("sync leaves a drifted clone with local edits alone, and the lock with it")
+    func syncKeepsLockForDirtyClone() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        let first = try await fixture.setUp()
+        try await fixture.commitUpstream(version: "v2")
+        _ = try await fixture.git(["pull", "--quiet"], in: fixture.clone)
+        try "edited\n".write(
+            to: fixture.clone.appending(path: "skills/alpha/SKILL.md", directoryHint: .notDirectory),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        var installer = try fixture.installer()
+        let report = try await installer.sync()
+
+        #expect(report.failures.count == 1)
+        #expect(installer.workspace.lock["alpha"]?.commit == first)
+        #expect(try fixture.content(of: "alpha") == "edited\n")
+    }
+}
+
+extension RollbackTests.Fixture {
+    func ref(_ skill: String) -> SkillRef {
+        SkillRef(host: "example.com", owner: "o", repo: "r", skillID: "skills/\(skill)")
+    }
+
+    func head() async throws -> String {
+        try await git(["rev-parse", "HEAD"], in: clone)
+    }
+
+    /// Adds a skill upstream that the existing clone does not have yet.
+    @discardableResult
+    func commitNewSkill(_ name: String) async throws -> String {
+        let directory = upstream.appending(path: "skills/\(name)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try "---\nname: \(name)\n---\n".write(
+            to: directory.appending(path: "SKILL.md", directoryHint: .notDirectory),
+            atomically: true,
+            encoding: .utf8
+        )
+        _ = try await git(["add", "-A"], in: upstream)
+        _ = try await git(["commit", "--quiet", "-m", "add \(name)"], in: upstream)
+        return try await git(["rev-parse", "HEAD"], in: upstream)
+    }
+
+    /// The state an older skiller left behind: `beta` locked at a newer commit than `alpha`,
+    /// with the clone checked out at the older one, where `beta` does not exist.
+    func lockStale(beta commit: String, cloneAt older: String) async throws {
+        var workspace = try Workspace(root: workspace.root)
+        let entry = LockedSkill(
+            name: "beta",
+            host: "example.com",
+            owner: "o",
+            repo: "r",
+            skillPath: "skills/beta",
+            commit: commit
+        )
+        try workspace.updateLock { $0.upsert(entry) }
+        _ = try await git(["fetch", "--quiet", "origin"], in: clone)
+        _ = try await git(["-c", "advice.detachedHead=false", "checkout", "--quiet", older], in: clone)
+    }
+}

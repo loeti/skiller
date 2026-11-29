@@ -77,22 +77,39 @@ public struct GitClient: Sendable {
     /// rather than an aborted sync.
     @discardableResult
     public func ensureCommit(_ commit: String, in directory: URL) async -> Bool {
+        guard await fetchCommit(commit, in: directory) else { return false }
+        return (try? await checkout(commit, in: directory)) != nil
+    }
+
+    /// Makes a commit available locally without checking it out. A shallow clone usually lacks
+    /// anything but its tip, so a missing commit is fetched on its own.
+    public func fetchCommit(_ commit: String, in directory: URL) async -> Bool {
         let hasCommit = try? await ProcessRunner.check(
             "git",
             ["rev-parse", "--verify", "--quiet", "\(commit)^{commit}"],
             workingDirectory: directory
         )
-        if hasCommit != nil {
-            return (try? await checkout(commit, in: directory)) != nil
-        }
+        if hasCommit != nil { return true }
 
         let fetched = try? await ProcessRunner.check(
             "git",
             ["fetch", "--quiet", "--depth", "1", "origin", commit],
             workingDirectory: directory
         )
-        guard fetched != nil else { return false }
-        return (try? await checkout(commit, in: directory)) != nil
+        return fetched != nil
+    }
+
+    /// Committer date of a commit that is already present locally.
+    ///
+    /// Used to pick the newest of several commits. Ancestry would be the more exact test, but a
+    /// depth-1 clone has no history to walk, while every fetched commit carries its date.
+    public func commitDate(_ commit: String, in directory: URL) async -> Date? {
+        guard let output = try? await ProcessRunner.check(
+            "git",
+            ["show", "-s", "--format=%ct", commit],
+            workingDirectory: directory
+        ).output, let seconds = TimeInterval(output) else { return nil }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     public func checkout(_ ref: String, in directory: URL) async throws {

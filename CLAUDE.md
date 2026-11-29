@@ -82,6 +82,12 @@ sync, adopt. Everything routes through it so the lock file cannot drift from the
 `ProjectApplier` is the one exception: it writes outside the workspace, into a project's
 `.claude/skills/`, and touches no workspace state at all.
 
+**The commit belongs to the clone, not the skill.** Every skill from one repository is a path
+into the same working tree, so any operation that moves a clone must move every lock entry
+sharing it (`LockFile.moveClone`). `sync` therefore works per clone first (`skillsByClone`),
+then per skill; entries that disagree — lock files from before this rule — are reconciled
+onto the newest commit by date, because a shallow clone has no history for ancestry checks.
+
 ### Flattening groups into a project
 
 `GroupResolver` walks a group tree down to leaf skills; `ProjectApplier` materialises the
