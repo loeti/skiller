@@ -9,7 +9,11 @@ import Foundation
 /// - `owner/repo@main`, `owner/repo/skill@v2`  — with an explicit git ref
 /// - `https://github.com/owner/repo`
 /// - `https://github.com/owner/repo/tree/main/skills/swiftui`
-/// - `git@github.com:owner/repo.git`
+/// - `git@github.com:owner/repo.git`, `ssh://git@host/owner/repo.git`
+/// - other forges by URL: `https://codeberg.org/owner/repo/src/branch/main/skills/x` (Forgejo,
+///   Gitea), `https://gitlab.com/owner/repo/-/tree/main/skills/x` (GitLab)
+/// - `codeberg.org/owner/repo[/skill-id]` — a host prefix, recognisable because GitHub owner
+///   names cannot contain a dot
 public struct SkillRef: Sendable, Hashable, Codable {
     public var host: String
     public var owner: String
@@ -19,7 +23,7 @@ public struct SkillRef: Sendable, Hashable, Codable {
     /// Branch, tag or commit. `nil` means the repository's default branch.
     public var gitRef: String?
 
-    public init(host: String = "github.com", owner: String, repo: String, skillID: String? = nil, gitRef: String? = nil) {
+    public init(host: String = SkillRef.defaultHost, owner: String, repo: String, skillID: String? = nil, gitRef: String? = nil) {
         self.host = host
         self.owner = owner
         self.repo = repo
@@ -27,8 +31,16 @@ public struct SkillRef: Sendable, Hashable, Codable {
         self.gitRef = gitRef
     }
 
-    /// `owner/repo` — identifies the clone, independent of which skill is wanted.
-    public var repoSlug: String { "\(owner)/\(repo)" }
+    public static let defaultHost = "github.com"
+
+    /// `owner/repo` — identifies the clone, independent of which skill is wanted. Prefixed with
+    /// the host for anything but GitHub, where `owner/repo` alone would be ambiguous.
+    public var repoSlug: String {
+        host == Self.defaultHost ? "\(owner)/\(repo)" : "\(host)/\(owner)/\(repo)"
+    }
+
+    /// Whether the GitHub-only registries can know anything about this repository.
+    public var isOnGitHub: Bool { host == Self.defaultHost }
 
     /// Stable identity used for deduplication and display: `owner/repo[/skill-id]`.
     public var canonical: String {
@@ -59,7 +71,7 @@ extension SkillRef {
     public enum ParseError: Error, CustomStringConvertible, Equatable {
         case empty
         case notEnoughComponents(String)
-        case unsupportedHost(String)
+        case nestedNamespace(String)
 
         public var description: String {
             switch self {
@@ -67,8 +79,11 @@ extension SkillRef {
                 "Empty skill reference."
             case .notEnoughComponents(let input):
                 "'\(input)' is not a valid skill reference. Expected 'owner/repo' or 'owner/repo/skill-id'."
-            case .unsupportedHost(let host):
-                "Host '\(host)' is not supported. Only github.com works today."
+            case .nestedNamespace(let input):
+                """
+                '\(input)' lives in a nested group, which is not supported yet. Clone it yourself \
+                and use `skiller adopt` instead.
+                """
             }
         }
     }
@@ -77,16 +92,16 @@ extension SkillRef {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ParseError.empty }
 
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-            try self.init(parsingWebURL: trimmed)
-        } else if trimmed.contains("@") && trimmed.contains(":") && !trimmed.hasPrefix("http") {
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") || trimmed.hasPrefix("ssh://") {
+            try self.init(parsingURL: trimmed)
+        } else if trimmed.contains("@") && trimmed.contains(":") {
             try self.init(parsingSCPStyle: trimmed)
         } else {
             try self.init(parsingSlug: trimmed)
         }
     }
 
-    /// `owner/repo[/skill/path][@ref]`
+    /// `[host/]owner/repo[/skill/path][@ref]`
     private init(parsingSlug input: String) throws {
         var body = input
         var ref: String?
@@ -96,11 +111,18 @@ extension SkillRef {
             body = String(body[..<atIndex])
         }
 
-        let components = body.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var components = body.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        // GitHub owner names are letters, digits and hyphens, so a dot in the first component
+        // can only be a host. That is also how a manifest spells its sources.
+        var host = Self.defaultHost
+        if components.count >= 3, components[0].contains(".") {
+            host = Self.normalizedHost(components.removeFirst())
+        }
         guard components.count >= 2 else { throw ParseError.notEnoughComponents(input) }
 
         let skill = components.count > 2 ? components[2...].joined(separator: "/") : nil
         self.init(
+            host: host,
             owner: components[0],
             repo: Self.strippingGitSuffix(components[1]),
             skillID: skill,
@@ -108,47 +130,73 @@ extension SkillRef {
         )
     }
 
-    /// `https://github.com/owner/repo[/tree/<ref>/<skill path>]`
-    private init(parsingWebURL input: String) throws {
-        guard let url = URL(string: input), let host = url.host() else {
+    /// A web or `ssh://` URL. Web URLs may point into the tree; each forge spells that
+    /// differently:
+    ///
+    /// - GitHub:          `/owner/repo/tree/<ref>/<path>`, `/blob/<ref>/<path>`
+    /// - Forgejo, Gitea:  `/owner/repo/src/branch/<ref>/<path>` (also `tag`, `commit`)
+    /// - GitLab:          `/owner/repo/-/tree/<ref>/<path>`, `/-/blob/<ref>/<path>`
+    ///
+    /// Branch names containing a slash cannot be told apart from the path in any of these
+    /// forms; the first component is taken as the ref, as the forges' own URL parsers do.
+    private init(parsingURL input: String) throws {
+        guard let url = URL(string: input), let rawHost = url.host() else {
             throw ParseError.notEnoughComponents(input)
         }
-        let normalizedHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        guard normalizedHost == "github.com" else { throw ParseError.unsupportedHost(normalizedHost) }
+        let host = Self.normalizedHost(rawHost)
 
         var components = url.pathComponents.filter { $0 != "/" }
+        // GitLab puts '-' between the project and the route. Anything before it is the
+        // project path, which for a nested group is longer than owner/repo.
+        if let dash = components.firstIndex(of: "-"), dash > 2 {
+            throw ParseError.nestedNamespace(input)
+        }
         guard components.count >= 2 else { throw ParseError.notEnoughComponents(input) }
 
         let owner = components.removeFirst()
         let repo = Self.strippingGitSuffix(components.removeFirst())
 
+        if components.first == "-" { components.removeFirst() }
+
         var gitRef: String?
-        var skillID: String?
-        // /tree/<ref>/<path...> and /blob/<ref>/<path...> both appear in the wild.
-        if let marker = components.first, marker == "tree" || marker == "blob" {
+        var treePath: [String]?
+        switch components.first {
+        case "tree", "blob":
             components.removeFirst()
             if !components.isEmpty { gitRef = components.removeFirst() }
-            if !components.isEmpty {
-                // A link may point at the SKILL.md itself; the skill is its directory.
-                if components.last?.caseInsensitiveCompare(SkillManifest.fileName) == .orderedSame {
-                    components.removeLast()
-                }
-                skillID = components.isEmpty ? nil : components.joined(separator: "/")
+            treePath = components
+        case "src":
+            components.removeFirst()
+            if let kind = components.first, ["branch", "tag", "commit"].contains(kind) {
+                components.removeFirst()
             }
+            if !components.isEmpty { gitRef = components.removeFirst() }
+            treePath = components
+        default:
+            // A bare repository URL, or an ssh:// URL with the skill path appended.
+            if url.scheme == "ssh", !components.isEmpty { treePath = components }
         }
 
-        self.init(host: normalizedHost, owner: owner, repo: repo, skillID: skillID, gitRef: gitRef)
+        var skillID: String?
+        if var path = treePath, !path.isEmpty {
+            // A link may point at the SKILL.md itself; the skill is its directory.
+            if path.last?.caseInsensitiveCompare(SkillManifest.fileName) == .orderedSame {
+                path.removeLast()
+            }
+            skillID = path.isEmpty ? nil : path.joined(separator: "/")
+        }
+
+        self.init(host: host, owner: owner, repo: repo, skillID: skillID, gitRef: gitRef)
     }
 
-    /// `git@github.com:owner/repo.git`
+    /// `git@host:owner/repo.git`
     private init(parsingSCPStyle input: String) throws {
         guard let colonIndex = input.firstIndex(of: ":") else {
             throw ParseError.notEnoughComponents(input)
         }
         let hostPart = String(input[..<colonIndex])
         let pathPart = String(input[input.index(after: colonIndex)...])
-        let host = hostPart.split(separator: "@").last.map(String.init) ?? hostPart
-        guard host == "github.com" else { throw ParseError.unsupportedHost(host) }
+        let host = Self.normalizedHost(hostPart.split(separator: "@").last.map(String.init) ?? hostPart)
 
         let components = pathPart.split(separator: "/").map(String.init)
         guard components.count >= 2 else { throw ParseError.notEnoughComponents(input) }
@@ -162,5 +210,11 @@ extension SkillRef {
 
     private static func strippingGitSuffix(_ name: String) -> String {
         name.hasSuffix(".git") ? String(name.dropLast(4)) : name
+    }
+
+    /// Lower-cased, without `www.`, so one repository never gets two clones.
+    private static func normalizedHost(_ host: String) -> String {
+        let lowered = host.lowercased()
+        return lowered.hasPrefix("www.") ? String(lowered.dropFirst(4)) : lowered
     }
 }

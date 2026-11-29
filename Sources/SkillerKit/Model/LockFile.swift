@@ -182,7 +182,7 @@ public struct LockedSkill: Codable, Sendable, Equatable {
     public var cloneKey: String { "\(host)/\(owner)/\(repo)" }
 
     public var repoSlug: String {
-        origin == .local ? "(local)" : "\(owner)/\(repo)"
+        origin == .local ? "(local)" : ref.repoSlug
     }
 
     /// How the source is shown in listings: `owner/repo/skill-path`, or `(local)`.

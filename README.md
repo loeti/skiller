@@ -74,6 +74,14 @@ Referenzformen für `add`: `owner/repo`, `owner/repo/skill-id`, `owner/repo/skil
 `https://github.com/owner/repo/tree/main/skills/x`, `git@github.com:owner/repo.git`, oder die
 Nummer einer Zeile aus der letzten Suche.
 
+Andere Hosts gehen über ihre URL oder ein Host-Präfix:
+`https://codeberg.org/owner/repo/src/branch/main/skills/x` (Forgejo, Gitea),
+`https://gitlab.com/owner/repo/-/tree/main/skills/x` (GitLab), `git@codeberg.org:owner/repo.git`,
+`ssh://git@host/owner/repo.git` oder `codeberg.org/owner/repo/skills/x`. Geklont wird über
+`https://<host>/<owner>/<repo>.git`; wer SSH braucht, leitet das per `git config
+url.<ssh>.insteadOf` um. Projekte in verschachtelten GitLab-Gruppen werden noch nicht
+unterstützt. Die Suche bleibt bei GitHub und den Registries.
+
 Skills aus einem Repo teilen sich einen Clone und damit einen Commit. Bewegt `add` den Clone —
 mit `--update`, oder weil ein frisch gepushter Skill im bestehenden Clone noch fehlt und
 `add` deshalb einmal nachlädt —, ziehen die Lockfile-Einträge aller Skills aus diesem Repo

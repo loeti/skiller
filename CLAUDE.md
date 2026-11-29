@@ -106,6 +106,11 @@ resolved commit, groups, licence. `LockedSkill.init(from:)` decodes every field 
 older lock files keep loading; `WorkspaceConfig.migrate()` version-bumps a config and adopts
 sources added since it was written.
 
+`SkillRef` accepts any host. A dot in the first slug component means a host
+(`codeberg.org/o/r`), which is safe because GitHub owner names cannot contain one; it is also
+how the manifest spells sources. The registry index is GitHub-only, so `lookup(ref:)` skips
+other hosts rather than lending them a same-named GitHub repo's licence.
+
 Workspace resolution order (`Workspace.resolveRoot`): `--workspace` → `$AGENTIC_WORKSPACE` →
 nearest ancestor containing `.skiller/`.
 

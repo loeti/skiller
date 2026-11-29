@@ -308,7 +308,7 @@ public struct SkillInstaller: Sendable {
             onProgress?(.resolvingLicense(name: name))
             let license = LicenseResolver.resolve(
                 manifest: skill.manifest,
-                registry: registry.lookup(repo: ref.repoSlug, skillName: name),
+                registry: registry.lookup(ref: ref, skillName: name),
                 repositoryDirectory: repositoryDirectory
             )
 
@@ -598,7 +598,7 @@ public struct SkillInstaller: Sendable {
 
                     let license = LicenseResolver.resolve(
                         manifest: manifest,
-                        registry: registry.lookup(repo: entry.repoSlug, skillName: entry.name),
+                        registry: registry.lookup(ref: entry.ref, skillName: entry.name),
                         repositoryDirectory: repositoryDirectory
                     )
                     if entry.license != license.license || entry.distribution != license.distribution {

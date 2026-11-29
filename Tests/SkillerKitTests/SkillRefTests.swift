@@ -65,11 +65,55 @@ struct SkillRefTests {
         }
     }
 
-    @Test("non-GitHub hosts are rejected for now")
-    func rejectsOtherHosts() {
+    @Test("Forgejo and Gitea tree URLs carry ref and path")
+    func parsesForgejoURL() throws {
+        let ref = try SkillRef(parsing: "https://codeberg.org/owner/repo/src/branch/main/skills/swiftui")
+        #expect(ref.host == "codeberg.org")
+        #expect(ref.repoSlug == "codeberg.org/owner/repo")
+        #expect(ref.gitRef == "main")
+        #expect(ref.skillID == "skills/swiftui")
+        #expect(try SkillRef(parsing: "https://git.example.org/o/r/src/tag/v1/s/SKILL.md").skillID == "s")
+    }
+
+    @Test("GitLab tree URLs carry ref and path, behind the dash")
+    func parsesGitLabURL() throws {
+        let ref = try SkillRef(parsing: "https://gitlab.com/owner/repo/-/tree/v2/skills/x")
+        #expect(ref.host == "gitlab.com")
+        #expect(ref.owner == "owner")
+        #expect(ref.repo == "repo")
+        #expect(ref.gitRef == "v2")
+        #expect(ref.skillID == "skills/x")
+    }
+
+    @Test("a GitLab project in a nested group is refused rather than misread")
+    func rejectsNestedGitLabGroups() {
         #expect(throws: SkillRef.ParseError.self) {
-            try SkillRef(parsing: "https://gitlab.com/owner/repo")
+            try SkillRef(parsing: "https://gitlab.com/group/sub/repo/-/tree/main/x")
         }
+    }
+
+    @Test("SSH forms work for any host")
+    func parsesSSHForms() throws {
+        let scp = try SkillRef(parsing: "git@codeberg.org:owner/repo.git")
+        #expect(scp.host == "codeberg.org")
+        #expect(scp.cloneURL?.absoluteString == "https://codeberg.org/owner/repo.git")
+
+        let url = try SkillRef(parsing: "ssh://git@forge.example.com:2222/owner/repo.git")
+        #expect(url.host == "forge.example.com")
+        #expect(url.owner == "owner")
+        #expect(url.repo == "repo")
+        #expect(url.skillID == nil)
+    }
+
+    @Test("a host prefix in front of owner/repo selects that host")
+    func parsesHostPrefixedSlug() throws {
+        let ref = try SkillRef(parsing: "Codeberg.org/owner/repo/skills/x@main")
+        #expect(ref.host == "codeberg.org")
+        #expect(ref.skillID == "skills/x")
+        #expect(ref.gitRef == "main")
+        // Without a dot it is still an owner on GitHub.
+        #expect(try SkillRef(parsing: "owner/repo/skill").host == "github.com")
+        #expect(try SkillRef(parsing: "github.com/owner/repo").repoSlug == "owner/repo")
     }
 
     @Test("clone URL is derived from host, owner and repo")
