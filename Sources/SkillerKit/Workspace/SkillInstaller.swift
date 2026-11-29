@@ -771,13 +771,13 @@ public struct SkillInstaller: Sendable {
                 """
             case .localChanges(let name, let repository):
                 """
-                Not rolling back '\(name)': \(repository) has uncommitted changes, which a checkout \
-                would mix with the old commit. Discard them with `git -C <clone> restore .` first.
+                Not moving '\(name)' to another commit: \(repository) has uncommitted changes, which \
+                a checkout would mix with the other commit. Discard them with `git -C <clone> restore .` first.
                 """
             case .unreachable(let name, let commit):
                 "'\(name)': commit \(commit) can no longer be fetched — it may have been force-pushed away."
             case .missingAtCommit(let name, let skillPath, let commit):
-                "'\(name)': '\(skillPath)' does not exist at \(commit), so rolling back would break it. Nothing was changed."
+                "'\(name)': '\(skillPath)' does not exist at \(commit), so moving there would break it. Nothing was changed."
             }
         }
     }
@@ -797,6 +797,37 @@ public struct SkillInstaller: Sendable {
             throw RollbackError.noPreviousCommit(name: name)
         }
 
+        let moved = try await moveClone(of: entry, to: target)
+        return RollbackOutcome(
+            name: name,
+            from: entry.commit,
+            to: target,
+            alsoMoved: moved.filter { $0 != name }
+        )
+    }
+
+    /// Checks out `commit` for an installed skill — and with it every skill sharing its clone.
+    ///
+    /// `skiller install` uses this to honour a project's pinned commit. Unlike `rollback` the
+    /// target is given, not taken from the lock.
+    ///
+    /// - Returns: the names of every lock entry that moved, including `name`.
+    @discardableResult
+    public mutating func checkout(name: String, commit: String) async throws -> [String] {
+        guard let entry = workspace.lock[name] else {
+            throw InstallError.notInstalled(name: name)
+        }
+        guard entry.origin == .git else {
+            throw RollbackError.localSkill(name: name)
+        }
+        guard entry.commit != commit else { return [] }
+        return try await moveClone(of: entry, to: commit)
+    }
+
+    /// Moves the clone behind `entry` to `target` and records that for every entry sharing it.
+    /// Refuses, and leaves the clone where it was, when that would lose edits or break `entry`.
+    private mutating func moveClone(of entry: LockedSkill, to target: String) async throws -> [String] {
+        let name = entry.name
         try await git.ensureAvailable()
         let repositoryDirectory = workspace.layout.repositoryDirectory(for: entry)
         if git.isRepository(repositoryDirectory) {
@@ -841,12 +872,7 @@ public struct SkillInstaller: Sendable {
         try workspace.updateLock { lock in
             moved = lock.moveClone(entry.cloneKey, to: target)
         }
-        return RollbackOutcome(
-            name: name,
-            from: entry.commit,
-            to: target,
-            alsoMoved: moved.filter { $0 != name }
-        )
+        return moved
     }
 
     // MARK: - Adoption

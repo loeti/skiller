@@ -21,6 +21,13 @@ public enum WorkspaceDoctor {
             case inconsistentRepositoryCommit
             /// An entry's commit is not the one its clone has checked out.
             case commitMismatch
+            // Project checks, from `ProjectDoctor`.
+            /// A vendored copy differs from the hash recorded when it was made.
+            case vendorModified
+            case vendorMissing
+            case localSkillMissing
+            /// A link in `.claude/skills/` the manifest calls for is missing or wrong.
+            case projectLinkMissing
         }
 
         public var kind: Kind

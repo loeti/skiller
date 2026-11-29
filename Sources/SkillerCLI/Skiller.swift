@@ -16,6 +16,7 @@ struct Skiller: AsyncParsableCommand {
             LinkCommand.self,
             UnlinkCommand.self,
             ApplyCommand.self,
+            InstallCommand.self,
             ListCommand.self,
             InfoCommand.self,
             RemoveCommand.self,

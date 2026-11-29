@@ -42,15 +42,44 @@ struct SyncCommand: AsyncParsableCommand {
 struct DoctorCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "doctor",
-        abstract: "Report inconsistencies. Never changes anything."
+        abstract: "Report inconsistencies. Never changes anything.",
+        discussion: """
+            Checks the workspace, and — when the project directory has an .agents/skills.json — \
+            the project too: vendored copies that were edited since they were copied, and \
+            links the manifest calls for. Project paths are relative to the project.
+            """
     )
+
+    @Option(name: .long, help: "Project directory to check as well. Defaults to the current directory.")
+    var project: String?
 
     @OptionGroup var workspaceOptions: WorkspaceOptions
     @OptionGroup var output: OutputOptions
 
     func run() async throws {
-        let workspace = try workspaceOptions.resolve()
-        let issues = await WorkspaceDoctor.diagnose(workspace)
+        let projectRoot = URL(
+            filePath: project ?? FileManager.default.currentDirectoryPath,
+            directoryHint: .isDirectory
+        ).standardizedFileURL
+        let projectIssues = try ProjectDoctor.diagnose(projectRoot: projectRoot)
+        let hasManifest = FileManager.default.fileExists(
+            atPath: ProjectApplier(projectRoot: projectRoot, installsDirectory: projectRoot)
+                .manifestFile.path(percentEncoded: false)
+        )
+
+        // Someone who only consumes a project's vendored skills may have no workspace at all;
+        // the project check still makes sense for them.
+        let workspace: Workspace?
+        do {
+            workspace = try workspaceOptions.resolve()
+        } catch where hasManifest {
+            workspace = nil
+        }
+        var issues = projectIssues
+        if let workspace { issues = await WorkspaceDoctor.diagnose(workspace) + projectIssues }
+        let checked = [workspace?.root.path(percentEncoded: false), hasManifest ? projectRoot.path(percentEncoded: false) : nil]
+            .compactMap { $0 }
+            .joined(separator: " and ")
 
         if output.json {
             struct Row: Encodable {
@@ -71,7 +100,7 @@ struct DoctorCommand: AsyncParsableCommand {
         }
 
         guard !issues.isEmpty else {
-            print("No problems found in \(workspace.root.path(percentEncoded: false)).")
+            print("No problems found in \(checked).")
             return
         }
 

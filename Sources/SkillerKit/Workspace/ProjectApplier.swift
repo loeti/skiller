@@ -1,13 +1,19 @@
 import Foundation
 
-/// Materialises a resolved set of skills as flat symlinks in a project's `.claude/skills/`.
+/// Materialises a resolved set of skills in a project's `.claude/skills/`.
 ///
-/// The workspace stays the single copy of every skill; a project only ever gets links into it.
-/// Links are absolute, because a project and its workspace are independent trees — see
-/// `LinkManager.LinkStyle`.
+/// By default the workspace stays the single copy of every skill and a project only gets
+/// absolute links into it — see `LinkManager.LinkStyle`. Those links work on this machine
+/// only, so two further modes record the skills in a checked-in manifest for everyone else
+/// (`ProjectManifest`): `pin` records source and commit, `vendor` copies the content in.
+///
+/// Reads the lock but never changes workspace state.
 public struct ProjectApplier: Sendable {
     public static let claudeDirectoryName = ".claude"
     public static let skillsSubdirectory = "skills"
+    public static let agentsDirectoryName = ".agents"
+    public static let manifestFileName = "skills.json"
+    public static let installScriptPath = "scripts/install-skills.sh"
     /// The block in `.gitignore` that `apply` owns. Everything outside it is the project's.
     public static let gitignoreBlockStart = "# >>> skiller"
     public static let gitignoreBlockEnd = "# <<< skiller"
@@ -39,7 +45,66 @@ public struct ProjectApplier: Sendable {
         projectRoot.appending(path: ".gitignore", directoryHint: .notDirectory)
     }
 
+    /// `.agents/skills/` — vendored copies and the project's own skills, both checked in.
+    public var agentSkillsDirectory: URL {
+        projectRoot
+            .appending(path: Self.agentsDirectoryName, directoryHint: .isDirectory)
+            .appending(path: Self.skillsSubdirectory, directoryHint: .isDirectory)
+    }
+
+    public var manifestFile: URL {
+        projectRoot
+            .appending(path: Self.agentsDirectoryName, directoryHint: .isDirectory)
+            .appending(path: Self.manifestFileName, directoryHint: .notDirectory)
+    }
+
+    public var installScript: URL {
+        projectRoot.appending(path: Self.installScriptPath, directoryHint: .notDirectory)
+    }
+
+    public func link(for name: String) -> URL {
+        skillsDirectory.appending(path: name, directoryHint: .notDirectory)
+    }
+
+    /// `.agents/skills/<name>`, where a vendored or project-owned skill lives.
+    public func agentSkillDirectory(for name: String) -> URL {
+        agentSkillsDirectory.appending(path: name, directoryHint: .notDirectory)
+    }
+
     // MARK: - Report
+
+    /// How `apply` materialises the skills.
+    public enum Mode: Sendable, Equatable {
+        /// Absolute links into the workspace, ignored by git. Nothing is recorded.
+        case link
+        /// Like `link`, and the source and commit are recorded in the manifest.
+        case pin
+        /// A checked-in copy in `.agents/skills/`, reached through a relative link.
+        case vendor
+    }
+
+    public enum ApplyError: Error, CustomStringConvertible, Equatable {
+        case unclearLicence([String])
+        case notPinnable([String])
+
+        public var description: String {
+            switch self {
+            case .unclearLicence(let names):
+                """
+                Not vendoring \(names.joined(separator: ", ")): the licence is unclear (⚠ licence?). \
+                Vendoring redistributes a skill inside this repository, which its licence has to \
+                allow. Check with `skiller info <name>`, then re-run with --allow-unknown-licence \
+                if you are sure. Nothing was changed.
+                """
+            case .notPinnable(let names):
+                """
+                Cannot pin \(names.joined(separator: ", ")): there is no repository to fetch it from \
+                (adopted from a local directory, or not in the lock file). Use --vendor to check \
+                the content in instead. Nothing was changed.
+                """
+            }
+        }
+    }
 
     public enum GitignoreOutcome: Sendable, Equatable {
         case created
@@ -72,39 +137,74 @@ public struct ProjectApplier: Sendable {
         public var stale: [String] = []
         /// Names where a real file or directory occupies the link path. Never touched.
         public var blocked: [String] = []
+        /// Skills whose content was copied into `.agents/skills/` by this run.
+        public var vendored: [String] = []
+        /// Vendored copies edited since they were made. Never overwritten.
+        public var modified: [String] = []
+        /// `name/path` of symlinks inside a skill that point outside it, left out of its copy.
+        public var skippedLinks: [String] = []
+        /// Skills the manifest says are vendored or the project's own, which this mode does
+        /// not touch.
+        public var keptByManifest: [String] = []
+        public var manifestUpdated = false
+        public var installScriptWritten = false
         public var gitignore: GitignoreOutcome = .disabled
         public var legacyGitignoreEntry: LegacyGitignoreEntry = .none
 
         public var madeChanges: Bool {
-            !created.isEmpty || !updated.isEmpty || !removed.isEmpty
+            !created.isEmpty || !updated.isEmpty || !removed.isEmpty || !vendored.isEmpty
+                || manifestUpdated || installScriptWritten
                 || gitignore == .updated || gitignore == .created
         }
     }
 
     // MARK: - Apply
 
-    /// - Parameter clean: remove every symlink already in `.claude/skills/` first. Real files
-    ///   and directories are never removed, with or without this flag — `LinkManager` refuses.
+    /// - Parameter mode: see `Mode`.
+    /// - Parameter lock: where each skill came from; `pin` and `vendor` record it.
+    /// - Parameter allowUnknownLicence: vendor skills whose licence needs review anyway.
+    /// - Parameter clean: remove the existing symlinks in `.claude/skills/` first, except the
+    ///   checked-in ones the manifest records. Real files and directories are never removed,
+    ///   with or without this flag — `LinkManager` refuses.
     /// - Parameter dryRun: compute the same report without touching the filesystem.
     public func apply(
         _ skills: [ResolvedSkill],
+        mode: Mode = .link,
+        lock: LockFile = LockFile(),
+        allowUnknownLicence: Bool = false,
         clean: Bool = false,
         dryRun: Bool = false,
         updateGitignore: Bool = true
     ) throws -> Report {
         var report = Report()
         let applied = Set(skills.map(\.name))
+        let manifestBefore = try ProjectManifest.read(from: manifestFile)
+        var manifest = manifestBefore ?? ProjectManifest()
+
+        // Checked in on purpose. Another mode must not turn them back into machine-local links.
+        let protected = Set(manifest.names(.local) + (mode == .vendor ? [] : manifest.names(.vendor)))
+        let toApply = skills.filter { !protected.contains($0.name) }
+        report.keptByManifest = skills.map(\.name).filter { protected.contains($0) }
+
+        // Refuse before changing anything, so a refused apply leaves no half-done state.
+        try checkPreconditions(toApply, mode: mode, lock: lock, allowUnknownLicence: allowUnknownLicence)
 
         // Snapshot before anything changes, so `stale` describes what was there on arrival.
         let existingLinks = LinkManager.symlinks(in: skillsDirectory)
+        let checkedInLinks = Set(manifest.names(.local) + manifest.names(.vendor))
 
+        var cleared: Set<String> = []
         if clean {
-            for link in existingLinks {
+            for link in existingLinks where !checkedInLinks.contains(link.lastPathComponent) {
+                let name = link.lastPathComponent
                 if !dryRun { try LinkManager.removeLink(at: link) }
+                cleared.insert(name)
                 // A link that is about to be recreated is not a removal worth reporting; it
                 // shows up below as created or unchanged.
-                if !applied.contains(link.lastPathComponent) {
-                    report.removed.append(link.lastPathComponent)
+                if !applied.contains(name) {
+                    report.removed.append(name)
+                    // The project no longer uses it, so other machines should not restore it.
+                    if manifest[name]?.mode == .link { manifest[name] = nil }
                 }
             }
         }
@@ -113,36 +213,31 @@ public struct ProjectApplier: Sendable {
             try FileManager.default.createDirectory(at: skillsDirectory, withIntermediateDirectories: true)
         }
 
-        // A dry run leaves the links in place, so `--clean` has to be simulated for the report
-        // to match what a real run would print.
-        let clearedInDryRun: Set<String> = clean && dryRun
-            ? Set(existingLinks.map(\.lastPathComponent))
-            : []
-
-        for skill in skills {
-            let link = skillsDirectory.appending(path: skill.name, directoryHint: .notDirectory)
-            var state = LinkManager.state(of: link, expectedTarget: skill.installPath, style: .absolute)
-            if clearedInDryRun.contains(skill.name) { state = .missing }
-
-            switch state {
-            case .correct:
-                report.unchanged.append(skill.name)
-                continue
-            case .missing:
-                report.created.append(skill.name)
-            case .wrongTarget, .broken:
-                report.updated.append(skill.name)
-            case .occupiedByRealPath:
-                report.blocked.append(skill.name)
-                continue
-            }
-
-            if !dryRun {
-                try LinkManager.createLink(
-                    at: link,
-                    to: skill.installPath,
-                    replaceExisting: true,
-                    style: .absolute
+        /// Names that end up as machine-local links, for `.gitignore`.
+        var machineLocal: [String] = []
+        for skill in toApply {
+            switch mode {
+            case .link, .pin:
+                guard try applyLink(skill, cleared: cleared.contains(skill.name), dryRun: dryRun, report: &report)
+                else { continue }
+                machineLocal.append(skill.name)
+                if mode == .pin, let locked = lock[skill.name] {
+                    manifest[skill.name] = ProjectManifest.Entry(
+                        mode: .link,
+                        source: ProjectManifest.source(for: locked),
+                        ref: locked.gitRef,
+                        commit: locked.commit,
+                        license: locked.license
+                    )
+                }
+            case .vendor:
+                try applyVendored(
+                    skill,
+                    locked: lock[skill.name],
+                    manifest: &manifest,
+                    cleared: cleared.contains(skill.name),
+                    dryRun: dryRun,
+                    report: &report
                 )
             }
         }
@@ -154,19 +249,158 @@ public struct ProjectApplier: Sendable {
             }
         }
 
+        if manifest != (manifestBefore ?? ProjectManifest()) {
+            report.manifestUpdated = true
+            if !dryRun { try manifest.write(to: manifestFile) }
+        }
+        if !manifest.names(.link).isEmpty || !manifest.names(.local).isEmpty {
+            let script = Self.installScriptContents
+            let current = try? String(contentsOf: installScript, encoding: .utf8)
+            if current != script {
+                report.installScriptWritten = true
+                if !dryRun { try writeInstallScript(script) }
+            }
+        }
+
         if updateGitignore {
             // What will be a machine-local link once this run is done: our links that were
             // already there and survive, plus the ones this run leaves in place.
+            let vendoredNow = Set(manifest.names(.vendor))
             let surviving = existingLinks
-                .filter { isManaged($0) && !report.removed.contains($0.lastPathComponent) }
                 .map(\.lastPathComponent)
-            let applied = report.created + report.updated + report.unchanged
+                .filter { name in
+                    isManaged(link(for: name)) && !report.removed.contains(name) && !vendoredNow.contains(name)
+                }
             (report.gitignore, report.legacyGitignoreEntry) = try self.updateGitignore(
-                ignoring: Set(surviving + applied),
+                ignoring: Set(surviving + machineLocal),
                 dryRun: dryRun
             )
         }
         return report
+    }
+
+    private func checkPreconditions(
+        _ skills: [ResolvedSkill],
+        mode: Mode,
+        lock: LockFile,
+        allowUnknownLicence: Bool
+    ) throws {
+        switch mode {
+        case .link:
+            return
+        case .pin:
+            let unpinnable = skills.map(\.name).filter { lock[$0]?.origin != .git }
+            guard unpinnable.isEmpty else { throw ApplyError.notPinnable(unpinnable.sorted()) }
+        case .vendor:
+            guard !allowUnknownLicence else { return }
+            // An install the lock does not know has no recorded licence either.
+            let unclear = skills.map(\.name).filter { lock[$0]?.needsLicenseReview ?? true }
+            guard unclear.isEmpty else { throw ApplyError.unclearLicence(unclear.sorted()) }
+        }
+    }
+
+    /// Links a skill into the workspace. Returns whether a link is in place afterwards.
+    private func applyLink(
+        _ skill: ResolvedSkill,
+        cleared: Bool,
+        dryRun: Bool,
+        report: inout Report
+    ) throws -> Bool {
+        let link = link(for: skill.name)
+        var state = LinkManager.state(of: link, expectedTarget: skill.installPath, style: .absolute)
+        // A dry run leaves the links in place, so `--clean` has to be simulated for the report
+        // to match what a real run would print.
+        if cleared && dryRun { state = .missing }
+
+        switch state {
+        case .correct:
+            report.unchanged.append(skill.name)
+            return true
+        case .missing:
+            report.created.append(skill.name)
+        case .wrongTarget, .broken:
+            report.updated.append(skill.name)
+        case .occupiedByRealPath:
+            report.blocked.append(skill.name)
+            return false
+        }
+
+        if !dryRun {
+            try LinkManager.createLink(at: link, to: skill.installPath, replaceExisting: true, style: .absolute)
+        }
+        return true
+    }
+
+    /// Copies a skill into `.agents/skills/<name>/` and links it with a relative link, which,
+    /// unlike a link into the workspace, is valid in every clone of the project.
+    private func applyVendored(
+        _ skill: ResolvedSkill,
+        locked: LockedSkill?,
+        manifest: inout ProjectManifest,
+        cleared: Bool,
+        dryRun: Bool,
+        report: inout Report
+    ) throws {
+        let link = link(for: skill.name)
+        let copy = agentSkillDirectory(for: skill.name)
+        let recorded = manifest[skill.name]
+
+        var state = LinkManager.state(of: link, expectedTarget: copy, style: .relative)
+        if cleared && dryRun { state = .missing }
+        if state == .occupiedByRealPath {
+            report.blocked.append(skill.name)
+            return
+        }
+
+        let sourceHash = try SkillSnapshot.hash(of: skill.installPath)
+        var needsCopy = true
+        if FileManager.default.fileExists(atPath: LinkManager.filesystemPath(copy)) {
+            // Only a copy this manifest made may be replaced; anything else is the project's.
+            guard recorded?.mode == .vendor else {
+                report.blocked.append(skill.name)
+                return
+            }
+            let current = try SkillSnapshot.hash(of: copy)
+            guard current == recorded?.hash else {
+                report.modified.append(skill.name)
+                return
+            }
+            needsCopy = current != sourceHash
+        }
+
+        if needsCopy {
+            report.vendored.append(skill.name)
+            report.skippedLinks += SkillSnapshot.files(in: skill.installPath).escapingLinks
+                .map { "\(skill.name)/\($0)" }
+            if !dryRun {
+                try FileManager.default.createDirectory(at: agentSkillsDirectory, withIntermediateDirectories: true)
+                try SkillSnapshot.copy(from: skill.installPath, to: copy)
+            }
+        }
+
+        switch state {
+        case .correct:
+            report.unchanged.append(skill.name)
+        case .missing:
+            report.created.append(skill.name)
+        case .wrongTarget, .broken:
+            report.updated.append(skill.name)
+        case .occupiedByRealPath:
+            return
+        }
+        if !dryRun {
+            try LinkManager.createLink(at: link, to: copy, replaceExisting: true, style: .relative)
+        }
+
+        let commit = locked.flatMap { $0.origin == .git && !$0.commit.isEmpty ? $0.commit : nil }
+        manifest[skill.name] = ProjectManifest.Entry(
+            mode: .vendor,
+            source: locked.flatMap(ProjectManifest.source(for:)),
+            ref: locked?.gitRef,
+            commit: commit,
+            hash: sourceHash,
+            license: locked?.license
+        )
     }
 
     /// Whether a link in `.claude/skills/` was put there by this workspace, i.e. points at one
