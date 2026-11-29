@@ -22,6 +22,32 @@ struct SharedCloneTests {
         #expect(installer.workspace.lock["alpha"]?.previousCommit == first)
     }
 
+    @Test("a skill pushed after the clone was made is found by fetching once")
+    func fetchesForMissingSkill() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        _ = try await fixture.setUp()
+        let second = try await fixture.commitNewSkill("beta")
+
+        var installer = try fixture.installer()
+        let outcomes = try await installer.install(ref: fixture.ref("beta"))
+
+        #expect(outcomes.map(\.name) == ["beta"])
+        #expect(installer.workspace.lock["beta"]?.commit == second)
+        // The fetch moved the shared working tree, so the lock has to say so for alpha too.
+        #expect(installer.workspace.lock["alpha"]?.commit == second)
+    }
+
+    @Test("a skill missing at the tip as well still fails, after a single fetch")
+    func missingEverywhereFails() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        _ = try await fixture.setUp()
+
+        var installer = try fixture.installer()
+        await #expect(throws: SkillDiscovery.ResolutionError.self) {
+            try await installer.install(ref: fixture.ref("nope"))
+        }
+    }
+
     @Test("sync puts a clone on the newest commit its entries disagree on, whatever their order")
     func syncReconcilesDisagreeingEntries() async throws {
         let fixture = try Fixture(skills: ["alpha"])

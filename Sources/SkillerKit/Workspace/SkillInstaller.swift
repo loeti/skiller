@@ -28,6 +28,7 @@ public struct SkillInstaller: Sendable {
         case noSuchGroup(String)
         case groupContainsItself(group: String, target: String)
         case ambiguousLinkTarget(String)
+        case fetchFailedForMissingSkill(notFound: String, repoSlug: String, reason: String)
 
         public var description: String {
             switch self {
@@ -47,6 +48,13 @@ public struct SkillInstaller: Sendable {
                 """
             case .notAdoptable(let path, let reason):
                 "Cannot adopt '\(path)': \(reason)."
+            case .fetchFailedForMissingSkill(let notFound, let repoSlug, let reason):
+                """
+                \(notFound)
+                The existing clone of \(repoSlug) may simply predate the skill, but fetching it failed:
+                \(reason)
+                Re-run with --update once the repository is reachable.
+                """
             case .noSuchGroup(let group):
                 "No group 'skills/\(group)'."
             case .groupContainsItself(let group, let target):
@@ -86,7 +94,7 @@ public struct SkillInstaller: Sendable {
         /// True when the lock already had this skill at this commit and nothing was fetched.
         public var wasUpToDate: Bool
         /// Other installed skills from the same clone whose lock entries moved to `commit`,
-        /// because installing this one moved the working tree they all share.
+        /// because fetching for this one moved the working tree they all share.
         public var alsoMoved: [String] = []
     }
 
@@ -99,6 +107,27 @@ public struct SkillInstaller: Sendable {
         group: String? = nil,
         forceUpdate: Bool = false,
         onProgress: (@Sendable (Progress) -> Void)? = nil
+    ) async throws -> [InstallOutcome] {
+        try await install(
+            ref: ref,
+            as: explicitName,
+            group: group,
+            forceUpdate: forceUpdate,
+            fetchIfMissing: true,
+            onProgress: onProgress
+        )
+    }
+
+    /// - Parameter fetchIfMissing: whether a skill missing from an existing clone triggers one
+    ///   fetch and a retry. The retry passes `false`, so a skill that is missing at the tip too
+    ///   fails instead of looping.
+    private mutating func install(
+        ref: SkillRef,
+        as explicitName: String?,
+        group: String?,
+        forceUpdate: Bool,
+        fetchIfMissing: Bool,
+        onProgress: (@Sendable (Progress) -> Void)?
     ) async throws -> [InstallOutcome] {
         try await git.ensureAvailable()
         try workspace.layout.createDirectories()
@@ -157,11 +186,43 @@ public struct SkillInstaller: Sendable {
 
         onProgress?(.scanning(repo: ref.repoSlug))
         let discovered = SkillDiscovery.discoverSkills(in: repositoryDirectory)
-        guard !discovered.isEmpty else { throw InstallError.noSkillsInRepository(ref.repoSlug) }
 
         let targets: [DiscoveredSkill]
         if let skillID = ref.skillID {
-            targets = [try SkillDiscovery.resolve(identifier: skillID, in: discovered, repoSlug: ref.repoSlug)]
+            do {
+                guard !discovered.isEmpty else { throw InstallError.noSkillsInRepository(ref.repoSlug) }
+                targets = [try SkillDiscovery.resolve(identifier: skillID, in: discovered, repoSlug: ref.repoSlug)]
+            } catch let notFound where alreadyCloned && !forceUpdate && fetchIfMissing {
+                // An existing clone is used as it is, so a skill pushed after it was made looks
+                // like it does not exist. Fetch once before saying so. The fetch moves the clone
+                // for every skill from this repository; `finishInstall` moves their lock entries
+                // with it.
+                onProgress?(.updating(repo: ref.repoSlug))
+                do {
+                    try await git.update(
+                        directory: repositoryDirectory,
+                        ref: ref.gitRef,
+                        depth: workspace.config.cloneDepth,
+                        onProgress: gitProgress
+                    )
+                } catch {
+                    throw InstallError.fetchFailedForMissingSkill(
+                        notFound: "\(notFound)",
+                        repoSlug: ref.repoSlug,
+                        reason: "\(error)"
+                    )
+                }
+                return try await install(
+                    ref: ref,
+                    as: explicitName,
+                    group: group,
+                    forceUpdate: false,
+                    fetchIfMissing: false,
+                    onProgress: onProgress
+                )
+            }
+        } else if discovered.isEmpty {
+            throw InstallError.noSkillsInRepository(ref.repoSlug)
         } else if discovered.count == 1 {
             targets = discovered
         } else if explicitName != nil {

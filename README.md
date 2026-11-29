@@ -75,7 +75,8 @@ Referenzformen für `add`: `owner/repo`, `owner/repo/skill-id`, `owner/repo/skil
 Nummer einer Zeile aus der letzten Suche.
 
 Skills aus einem Repo teilen sich einen Clone und damit einen Commit. Bewegt `add` den Clone —
-mit `--update` —, ziehen die Lockfile-Einträge aller Skills aus diesem Repo
+mit `--update`, oder weil ein frisch gepushter Skill im bestehenden Clone noch fehlt und
+`add` deshalb einmal nachlädt —, ziehen die Lockfile-Einträge aller Skills aus diesem Repo
 mit. `sync` checkt jeden Clone auf den gelockten Commit aus; widersprechen sich Einträge eines
 Repos (Lockfiles älterer Versionen), gewinnt der neueste. `doctor` meldet beides
 (`inconsistentRepositoryCommit`, `commitMismatch`).
