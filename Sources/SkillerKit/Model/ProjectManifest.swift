@@ -131,11 +131,8 @@ public struct ProjectManifest: Codable, Sendable, Equatable {
             if let commit = entry.commit, !Self.isCommit(commit) {
                 return "'\(name)': commit '\(commit)' is not a hexadecimal SHA"
             }
-            if let source = entry.source {
-                let parts = source.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-                guard parts.count >= 3, parts.allSatisfy(Self.isSafeComponent) else {
-                    return "'\(name)': source '\(source)' must be <host>/<owner>/<repo>[/<path>] without '.' or '..' segments"
-                }
+            if let source = entry.source, !Self.isSafeSource(source) {
+                return "'\(name)': source '\(source)' must be <host>/<owner>/<repo>[/<path>] without '.' or '..' segments"
             }
             if let ref = entry.ref, ref.hasPrefix("-") || ref.contains("..") || ref.isEmpty {
                 return "'\(name)': ref '\(ref)' is not a valid git ref"
@@ -148,6 +145,22 @@ public struct ProjectManifest: Codable, Sendable, Equatable {
     /// with `-` or `.`, which a shell or git would read as an option or a hidden entry.
     static func isSafeComponent(_ value: String) -> Bool {
         guard let first = value.first, first != "-", first != "." else { return false }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-@+"))
+        return value.unicodeScalars.allSatisfy { $0.isASCII && allowed.contains($0) }
+    }
+
+    /// Host, owner and repo become directories of their own under `downloads/`, so they get
+    /// the strict check. The skill path only ever sits inside the clone, and repositories do
+    /// keep skills in hidden directories such as `.claude/skills/x` — so there a leading dot
+    /// is fine, as it is in the generated install script.
+    static func isSafeSource(_ source: String) -> Bool {
+        let parts = source.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 3, parts.prefix(3).allSatisfy(isSafeComponent) else { return false }
+        return parts.dropFirst(3).allSatisfy(isSafePathComponent)
+    }
+
+    static func isSafePathComponent(_ value: String) -> Bool {
+        guard !value.isEmpty, value != ".", value != "..", !value.hasPrefix("-") else { return false }
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-@+"))
         return value.unicodeScalars.allSatisfy { $0.isASCII && allowed.contains($0) }
     }

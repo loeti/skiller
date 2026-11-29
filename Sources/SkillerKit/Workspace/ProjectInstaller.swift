@@ -110,7 +110,20 @@ public struct ProjectInstaller: Sendable {
                 return
             }
         } else {
-            _ = try await installer.install(ref: ref, as: name, onProgress: onProgress)
+            do {
+                _ = try await installer.install(ref: ref, as: name, onProgress: onProgress)
+            } catch where !pinned.isEmpty {
+                // Resolved at the tip, a skill that was moved or deleted upstream since it was
+                // pinned is not found — but the pinned commit still has it. If that fails too,
+                // its error is the one that says why the pin cannot be restored.
+                _ = try await installer.install(
+                    ref: ref,
+                    as: name,
+                    atCommit: pinned,
+                    moveSharedClone: checkoutPinned,
+                    onProgress: onProgress
+                )
+            }
             report.installed.append(name)
         }
 

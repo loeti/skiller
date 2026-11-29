@@ -125,7 +125,7 @@ struct ProjectManifestTests {
         let project = try fixture.project()
         let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
         _ = try applier.apply(try Self.skills(fixture), mode: .vendor, lock: lock)
-        #expect(try ProjectDoctor.diagnose(projectRoot: project).isEmpty)
+        #expect(ProjectDoctor.diagnose(projectRoot: project).isEmpty)
 
         let file = applier.agentSkillDirectory(for: "skill").appending(path: "SKILL.md")
         try "edited by hand\n".write(to: file, atomically: true, encoding: .utf8)
@@ -133,7 +133,7 @@ struct ProjectManifestTests {
         let again = try applier.apply(try Self.skills(fixture), mode: .vendor, lock: lock)
         #expect(again.modified == ["skill"])
         #expect(try String(contentsOf: file, encoding: .utf8) == "edited by hand\n")
-        #expect(try ProjectDoctor.diagnose(projectRoot: project).map(\.kind) == [.vendorModified])
+        #expect(ProjectDoctor.diagnose(projectRoot: project).map(\.kind) == [.vendorModified])
     }
 
     @Test("re-vendoring picks up new upstream content and a new hash")
@@ -290,8 +290,86 @@ struct ProjectManifestTests {
 
         try ProjectManifest(skills: [
             "swiftui@owner": .init(mode: .link, source: "codeberg.org/o/r.js/skills/x", commit: "a1b2c3d4e5"),
+            // Skills in hidden directories inside a repository are ordinary.
+            "hidden": .init(mode: .link, source: "github.com/o/r/.claude/skills/hidden", commit: "a1b2c3d4e5"),
         ]).write(to: applier.manifestFile)
-        #expect(try ProjectManifest.read(from: applier.manifestFile)?.skills.count == 1)
+        #expect(try ProjectManifest.read(from: applier.manifestFile)?.skills.count == 2)
+        // The repository itself is still a directory of its own under downloads/.
+        #expect(!ProjectManifest.isSafeSource("github.com/.o/r"))
+    }
+
+    @Test("pinning a lock entry without a commit is refused instead of writing an unreadable manifest")
+    func pinRefusesMissingCommit() throws {
+        let fixture = try Fixture()
+        var lock = try Self.prepare(fixture, ["skill"])
+        var entry = try #require(lock["skill"])
+        entry.commit = ""
+        lock.upsert(entry)
+        let project = try fixture.project()
+        let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
+
+        #expect(throws: ProjectApplier.ApplyError.noCommitRecorded(["skill"])) {
+            try applier.apply(try Self.skills(fixture), mode: .pin, lock: lock)
+        }
+        #expect(!FileManager.default.fileExists(atPath: applier.manifestFile.path(percentEncoded: false)))
+    }
+
+    @Test("a plain apply goes ahead without a manifest it cannot read, and doctor reports it")
+    func linkModeToleratesUnreadableManifest() throws {
+        let fixture = try Fixture()
+        let lock = try Self.prepare(fixture, ["skill"])
+        let project = try fixture.project()
+        let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
+        try FileManager.default.createDirectory(
+            at: applier.manifestFile.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let foreign = #"{ "skills": ["someone", "else"] }"#
+        try foreign.write(to: applier.manifestFile, atomically: true, encoding: .utf8)
+
+        let report = try applier.apply(try Self.skills(fixture), mode: .link, lock: lock, clean: true)
+
+        #expect(report.unreadableManifest != nil)
+        #expect(report.created == ["skill"])
+        #expect(!report.manifestUpdated)
+        #expect(try String(contentsOf: applier.manifestFile, encoding: .utf8) == foreign)
+        #expect(ProjectDoctor.diagnose(projectRoot: project).map(\.kind) == [.manifestUnreadable])
+    }
+
+    @Test("a directory reached through an alias inside the skill is copied under both names")
+    func vendorKeepsAliasedDirectories() throws {
+        let fixture = try Fixture()
+        let lock = try Self.prepare(fixture, ["skill"])
+        let install = fixture.workspace.layout.installLink(name: "skill")
+        let scripts = install.appending(path: "scripts", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
+        try "echo hi\n".write(to: scripts.appending(path: "run.sh"), atomically: true, encoding: .utf8)
+        // `bin` sorts first, so a global visited set would have dropped `scripts`.
+        try FileManager.default.createSymbolicLink(
+            atPath: install.appending(path: "bin").path(percentEncoded: false),
+            withDestinationPath: "scripts"
+        )
+
+        let project = try fixture.project()
+        let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
+        _ = try applier.apply(try Self.skills(fixture), mode: .vendor, lock: lock)
+
+        let copy = applier.agentSkillDirectory(for: "skill")
+        for path in ["bin/run.sh", "scripts/run.sh"] {
+            #expect(FileManager.default.fileExists(atPath: copy.appending(path: path).path(percentEncoded: false)), "\(path)")
+        }
+    }
+
+    @Test("an unchanged .gitignore is left byte for byte, final newline and CRLF included")
+    func gitignoreUnchangedStaysUnchanged() {
+        #expect(ProjectApplier.rewriteGitignore("node_modules", ignoring: [], dropLegacyEntry: false) == "node_modules")
+
+        let crlf = "node_modules\r\n# >>> skiller\r\n.claude/skills/a\r\n# <<< skiller\r\n"
+        #expect(ProjectApplier.rewriteGitignore(crlf, ignoring: ["a"], dropLegacyEntry: false) == crlf)
+        #expect(
+            ProjectApplier.rewriteGitignore(crlf, ignoring: ["b"], dropLegacyEntry: false)
+                == "node_modules\r\n# >>> skiller\r\n.claude/skills/b\r\n# <<< skiller\r\n"
+        )
     }
 
     // MARK: - Install
@@ -316,7 +394,7 @@ struct ProjectManifestTests {
         #expect(try FileManager.default.destinationOfSymbolicLink(
             atPath: applier.link(for: "app-metadata").path(percentEncoded: false)
         ) == "../../.agents/skills/app-metadata")
-        #expect(try ProjectDoctor.diagnose(projectRoot: project).isEmpty)
+        #expect(ProjectDoctor.diagnose(projectRoot: project).isEmpty)
     }
 
     @Test("install moves a clone only this skill uses to the pinned commit")

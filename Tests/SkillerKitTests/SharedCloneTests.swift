@@ -48,6 +48,73 @@ struct SharedCloneTests {
         }
     }
 
+    @Test("a failed add puts the fetched clone back, so the other skills match the lock again")
+    func failedAddRestoresClone() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        let first = try await fixture.setUp()
+        try await fixture.commitUpstream(version: "v2")
+
+        var installer = try fixture.installer()
+        await #expect(throws: SkillDiscovery.ResolutionError.self) {
+            try await installer.install(ref: fixture.ref("nope"))
+        }
+
+        #expect(try await fixture.head() == first)
+        #expect(installer.workspace.lock["alpha"]?.commit == first)
+        #expect(try fixture.content(of: "alpha").contains("v1"))
+    }
+
+    @Test("add does not fetch over uncommitted edits in the clone")
+    func addKeepsLocalEdits() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        let first = try await fixture.setUp()
+        try await fixture.commitNewSkill("beta")
+        try "edited\n".write(
+            to: fixture.clone.appending(path: "skills/alpha/SKILL.md", directoryHint: .notDirectory),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        var installer = try fixture.installer()
+        await #expect(throws: SkillInstaller.InstallError.self) {
+            try await installer.install(ref: fixture.ref("beta"))
+        }
+
+        #expect(try await fixture.head() == first)
+        #expect(try fixture.content(of: "alpha") == "edited\n")
+    }
+
+    @Test("install restores a pinned skill that was removed upstream since, at its pinned commit")
+    func installRestoresPinRemovedUpstream() async throws {
+        let fixture = try Fixture(skills: ["alpha"])
+        let first = try await fixture.setUp()
+        let pinned = try await fixture.commitNewSkill("gone")
+        _ = try await fixture.git(["rm", "-r", "--quiet", "skills/gone"], in: fixture.upstream)
+        _ = try await fixture.git(["commit", "--quiet", "-m", "remove gone"], in: fixture.upstream)
+
+        let project = fixture.root.appending(path: "project", directoryHint: .isDirectory)
+        let applier = ProjectApplier(projectRoot: project, workspace: fixture.workspace)
+        try ProjectManifest(skills: [
+            "gone": .init(mode: .link, source: "example.com/o/r/skills/gone", commit: pinned),
+        ]).write(to: applier.manifestFile)
+
+        // The clone is shared with alpha, so it only moves when asked to.
+        var installer = ProjectInstaller(projectRoot: project, installer: try fixture.installer())
+        let refused = try await installer.install()
+        #expect(refused.failures.count == 1)
+        #expect(refused.failures.first?.contains("--checkout") == true)
+        #expect(installer.installer.workspace.lock["gone"] == nil)
+        #expect(installer.installer.workspace.lock["alpha"]?.commit == first)
+        #expect(try await fixture.head() == first)
+
+        let report = try await installer.install(checkoutPinned: true)
+        #expect(report.failures.isEmpty, "\(report.failures)")
+        #expect(report.installed == ["gone"])
+        #expect(installer.installer.workspace.lock["gone"]?.commit == pinned)
+        #expect(installer.installer.workspace.lock["alpha"]?.commit == pinned)
+        #expect(applier.isManaged(applier.link(for: "gone")))
+    }
+
     @Test("sync puts a clone on the newest commit its entries disagree on, whatever their order")
     func syncReconcilesDisagreeingEntries() async throws {
         let fixture = try Fixture(skills: ["alpha"])

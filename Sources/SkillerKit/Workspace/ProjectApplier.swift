@@ -86,6 +86,8 @@ public struct ProjectApplier: Sendable {
     public enum ApplyError: Error, CustomStringConvertible, Equatable {
         case unclearLicence([String])
         case notPinnable([String])
+        case noCommitRecorded([String])
+        case unrecordableSource([String])
 
         public var description: String {
             switch self {
@@ -101,6 +103,18 @@ public struct ProjectApplier: Sendable {
                 Cannot pin \(names.joined(separator: ", ")): there is no repository to fetch it from \
                 (adopted from a local directory, or not in the lock file). Use --vendor to check \
                 the content in instead. Nothing was changed.
+                """
+            case .noCommitRecorded(let names):
+                """
+                Cannot pin \(names.joined(separator: ", ")): the lock file records no commit for \
+                it, so there is nothing to pin to. `skiller sync` records the current one. \
+                Nothing was changed.
+                """
+            case .unrecordableSource(let names):
+                """
+                Cannot record \(names.joined(separator: ", ")) in the manifest: a path component \
+                is empty, '.', '..', starts with '-', or uses characters other than letters, \
+                digits and '._-@+'. Nothing was changed.
                 """
             }
         }
@@ -146,6 +160,9 @@ public struct ProjectApplier: Sendable {
         /// Skills the manifest says are vendored or the project's own, which this mode does
         /// not touch.
         public var keptByManifest: [String] = []
+        /// Why `.agents/skills.json` could not be read, when a plain link run went ahead without
+        /// it. The file is left untouched.
+        public var unreadableManifest: String?
         public var manifestUpdated = false
         public var installScriptWritten = false
         public var gitignore: GitignoreOutcome = .disabled
@@ -178,11 +195,25 @@ public struct ProjectApplier: Sendable {
     ) throws -> Report {
         var report = Report()
         let applied = Set(skills.map(\.name))
-        let manifestBefore = try ProjectManifest.read(from: manifestFile)
+        let manifestBefore: ProjectManifest?
+        do {
+            manifestBefore = try ProjectManifest.read(from: manifestFile)
+        } catch let error as ProjectManifest.ReadError where mode == .link {
+            // Plain links never write the manifest, so a file this tool cannot read — another
+            // tool's, or a broken one — need not stop them. `pin` and `vendor` still refuse.
+            report.unreadableManifest = error.reason
+            manifestBefore = nil
+        }
         var manifest = manifestBefore ?? ProjectManifest()
 
         // Checked in on purpose. Another mode must not turn them back into machine-local links.
-        let protected = Set(manifest.names(.local) + (mode == .vendor ? [] : manifest.names(.vendor)))
+        // Without a readable manifest, a link into `.agents/skills/` is the only sign of that.
+        let checkedInLinks = report.unreadableManifest == nil
+            ? Set(manifest.names(.local) + manifest.names(.vendor))
+            : Set(linksIntoAgentSkills())
+        let protected = report.unreadableManifest == nil
+            ? Set(manifest.names(.local) + (mode == .vendor ? [] : manifest.names(.vendor)))
+            : checkedInLinks
         let toApply = skills.filter { !protected.contains($0.name) }
         report.keptByManifest = skills.map(\.name).filter { protected.contains($0) }
 
@@ -191,7 +222,6 @@ public struct ProjectApplier: Sendable {
 
         // Snapshot before anything changes, so `stale` describes what was there on arrival.
         let existingLinks = LinkManager.symlinks(in: skillsDirectory)
-        let checkedInLinks = Set(manifest.names(.local) + manifest.names(.vendor))
 
         var cleared: Set<String> = []
         if clean {
@@ -249,7 +279,7 @@ public struct ProjectApplier: Sendable {
             }
         }
 
-        if manifest != (manifestBefore ?? ProjectManifest()) {
+        if report.unreadableManifest == nil, manifest != (manifestBefore ?? ProjectManifest()) {
             report.manifestUpdated = true
             if !dryRun { try manifest.write(to: manifestFile) }
         }
@@ -291,12 +321,28 @@ public struct ProjectApplier: Sendable {
         case .pin:
             let unpinnable = skills.map(\.name).filter { lock[$0]?.origin != .git }
             guard unpinnable.isEmpty else { throw ApplyError.notPinnable(unpinnable.sorted()) }
+            // Lock files from before commits were recorded decode with an empty one; a pin
+            // without a commit is nothing another machine could restore.
+            let uncommitted = skills.map(\.name).filter { lock[$0]?.commit.isEmpty ?? true }
+            guard uncommitted.isEmpty else { throw ApplyError.noCommitRecorded(uncommitted.sorted()) }
+            try checkRecordableSources(skills, lock: lock)
         case .vendor:
+            try checkRecordableSources(skills, lock: lock)
             guard !allowUnknownLicence else { return }
             // An install the lock does not know has no recorded licence either.
             let unclear = skills.map(\.name).filter { lock[$0]?.needsLicenseReview ?? true }
             guard unclear.isEmpty else { throw ApplyError.unclearLicence(unclear.sorted()) }
         }
+    }
+
+    /// `ProjectManifest.read` validates every source, so one it would reject must not be
+    /// written in the first place — the project would be locked out of its own manifest.
+    private func checkRecordableSources(_ skills: [ResolvedSkill], lock: LockFile) throws {
+        let unrecordable = skills.compactMap { skill -> String? in
+            guard let locked = lock[skill.name], let source = ProjectManifest.source(for: locked) else { return nil }
+            return ProjectManifest.isSafeSource(source) ? nil : "\(skill.name) (\(source))"
+        }
+        guard unrecordable.isEmpty else { throw ApplyError.unrecordableSource(unrecordable.sorted()) }
     }
 
     /// Links a skill into the workspace. Returns whether a link is in place afterwards.
@@ -403,6 +449,16 @@ public struct ProjectApplier: Sendable {
         )
     }
 
+    /// Names of links in `.claude/skills/` that point into `.agents/skills/`.
+    private func linksIntoAgentSkills() -> [String] {
+        LinkManager.symlinks(in: skillsDirectory).compactMap { link in
+            guard let destination = LinkManager.resolvedDestination(of: link),
+                  LinkManager.samePath(destination.deletingLastPathComponent(), agentSkillsDirectory)
+            else { return nil }
+            return link.lastPathComponent
+        }
+    }
+
     /// Whether a link in `.claude/skills/` was put there by this workspace, i.e. points at one
     /// of its installs. Anything else in that directory belongs to the project and is left alone.
     public func isManaged(_ link: URL) -> Bool {
@@ -452,20 +508,23 @@ public struct ProjectApplier: Sendable {
     /// `contents` with the skiller block replaced by one listing `names`, or removed when there
     /// are none. The block stays where it was, so a project that moved it keeps its order.
     static func rewriteGitignore(_ contents: String, ignoring names: Set<String>, dropLegacyEntry: Bool) -> String {
-        var lines = contents.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var lines = gitignoreLines(contents)
         // A trailing newline shows up as one empty last element; it is put back at the end.
         if lines.last == "" { lines.removeLast() }
+        let originalLines = lines
+        // Lines keep their '\r' in a CRLF file; the block is written in the file's own style
+        // so that comparing against the original stays exact.
+        let lineEnd = contents.contains("\r\n") ? "\r" : ""
 
         var insertionIndex: Int?
-        if let start = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == gitignoreBlockStart }) {
-            let end = lines[start...].firstIndex { $0.trimmingCharacters(in: .whitespaces) == gitignoreBlockEnd }
+        if let start = lines.firstIndex(where: { trimmed($0) == gitignoreBlockStart }) {
+            let end = lines[start...].firstIndex { trimmed($0) == gitignoreBlockEnd }
             lines.removeSubrange(start...(end ?? start))
             insertionIndex = start
         }
 
         if dropLegacyEntry {
-            for index in lines.indices.reversed()
-            where lines[index].trimmingCharacters(in: .whitespaces) == legacyGitignoreEntry {
+            for index in lines.indices.reversed() where trimmed(lines[index]) == legacyGitignoreEntry {
                 lines.remove(at: index)
                 if let insertion = insertionIndex, index < insertion { insertionIndex = insertion - 1 }
             }
@@ -475,10 +534,26 @@ public struct ProjectApplier: Sendable {
             let block = [gitignoreBlockStart]
                 + names.sorted().map { "\(claudeDirectoryName)/\(skillsSubdirectory)/\(gitignoreEscaped($0))" }
                 + [gitignoreBlockEnd]
-            lines.insert(contentsOf: block, at: insertionIndex ?? lines.count)
+            lines.insert(contentsOf: block.map { $0 + lineEnd }, at: insertionIndex ?? lines.count)
         }
 
+        // Untouched content comes back byte for byte, missing final newline included, so that
+        // an unchanged block never reads as an update.
+        guard lines != originalLines else { return contents }
+        // Every line but an unterminated last one already carries its '\r'.
+        if !lineEnd.isEmpty { lines = lines.map { $0.hasSuffix(lineEnd) ? $0 : $0 + lineEnd } }
         return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+    }
+
+    /// The lines of a `.gitignore`, each keeping the '\r' of a CRLF file. Not `split`: to Swift,
+    /// "\r\n" is one Character, so splitting on "\n" would leave a CRLF file in one piece.
+    private static func gitignoreLines(_ contents: String) -> [String] {
+        contents.components(separatedBy: "\n")
+    }
+
+    /// A `.gitignore` line without surrounding blanks, including the '\r' of a CRLF file.
+    private static func trimmed(_ line: some StringProtocol) -> String {
+        line.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// A file name as a literal gitignore pattern: glob characters, a leading `#` or `!` and
@@ -496,8 +571,8 @@ public struct ProjectApplier: Sendable {
 
     /// Whether some line ignores all of `.claude`, in any of the spellings git accepts.
     static func ignoresClaudeDirectory(_ contents: String) -> Bool {
-        for line in contents.split(separator: "\n", omittingEmptySubsequences: false) {
-            var pattern = line.trimmingCharacters(in: .whitespaces)
+        for line in gitignoreLines(contents) {
+            var pattern = trimmed(line)
             guard !pattern.isEmpty, !pattern.hasPrefix("#") else { continue }
             // A negation re-includes the path, so it is not a match.
             guard !pattern.hasPrefix("!") else { continue }
@@ -510,8 +585,8 @@ public struct ProjectApplier: Sendable {
 
     /// Whether the line older versions appended is present, in exactly that spelling.
     static func hasLegacyEntry(_ contents: String) -> Bool {
-        contents.split(separator: "\n").contains {
-            $0.trimmingCharacters(in: .whitespaces) == legacyGitignoreEntry
+        gitignoreLines(contents).contains {
+            trimmed($0) == legacyGitignoreEntry
         }
     }
 

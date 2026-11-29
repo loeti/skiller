@@ -92,6 +92,15 @@ struct SkillRefTests {
         }
     }
 
+    @Test("a GitLab project URL in a nested group is refused even without the dash")
+    func rejectsNestedGitLabProjectURL() throws {
+        #expect(throws: SkillRef.ParseError.nestedNamespace("https://gitlab.com/group/subgroup/project")) {
+            try SkillRef(parsing: "https://gitlab.com/group/subgroup/project")
+        }
+        // GitHub has no nesting; extra components there are just other pages.
+        #expect(try SkillRef(parsing: "https://github.com/owner/repo/issues").repo == "repo")
+    }
+
     @Test("SSH forms work for any host")
     func parsesSSHForms() throws {
         let scp = try SkillRef(parsing: "git@codeberg.org:owner/repo.git")

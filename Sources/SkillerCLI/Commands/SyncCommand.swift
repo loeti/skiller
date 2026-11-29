@@ -61,7 +61,7 @@ struct DoctorCommand: AsyncParsableCommand {
             filePath: project ?? FileManager.default.currentDirectoryPath,
             directoryHint: .isDirectory
         ).standardizedFileURL
-        let projectIssues = try ProjectDoctor.diagnose(projectRoot: projectRoot)
+        let projectIssues = ProjectDoctor.diagnose(projectRoot: projectRoot)
         let hasManifest = FileManager.default.fileExists(
             atPath: ProjectApplier(projectRoot: projectRoot, installsDirectory: projectRoot)
                 .manifestFile.path(percentEncoded: false)

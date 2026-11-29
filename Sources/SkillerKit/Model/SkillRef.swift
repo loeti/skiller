@@ -156,6 +156,14 @@ extension SkillRef {
         let owner = components.removeFirst()
         let repo = Self.strippingGitSuffix(components.removeFirst())
 
+        // A GitLab project in a nested group needs no '-' when the URL ends at the project:
+        // `gitlab.com/group/subgroup/project` would otherwise read as repository `subgroup`.
+        // GitHub has no nesting, and its other pages (`/issues`, …) are not worth refusing.
+        if host != Self.defaultHost, url.scheme != "ssh",
+           let next = components.first, !["-", "tree", "blob", "src"].contains(next) {
+            throw ParseError.nestedNamespace(input)
+        }
+
         if components.first == "-" { components.removeFirst() }
 
         var gitRef: String?

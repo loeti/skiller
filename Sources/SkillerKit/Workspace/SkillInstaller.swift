@@ -29,6 +29,8 @@ public struct SkillInstaller: Sendable {
         case groupContainsItself(group: String, target: String)
         case ambiguousLinkTarget(String)
         case fetchFailedForMissingSkill(notFound: String, repoSlug: String, reason: String)
+        case localChangesBlockFetch(notFound: String, repoSlug: String)
+        case pinnedCommitNeedsSharedClone(name: String, commit: String, sharers: [String])
 
         public var description: String {
             switch self {
@@ -54,6 +56,19 @@ public struct SkillInstaller: Sendable {
                 The existing clone of \(repoSlug) may simply predate the skill, but fetching it failed:
                 \(reason)
                 Re-run with --update once the repository is reachable.
+                """
+            case .localChangesBlockFetch(let notFound, let repoSlug):
+                """
+                \(notFound)
+                The existing clone of \(repoSlug) may simply predate the skill, but it has \
+                uncommitted changes, and fetching would reset over them. Commit or discard them \
+                in its downloads/ directory, then re-run.
+                """
+            case .pinnedCommitNeedsSharedClone(let name, let commit, let sharers):
+                """
+                '\(name)' is only found at the pinned commit \(commit), and the clone it needs \
+                is shared with \(sharers.joined(separator: ", ")), which would move along. \
+                Re-run with --checkout to move them all.
                 """
             case .noSuchGroup(let group):
                 "No group 'skills/\(group)'."
@@ -114,6 +129,42 @@ public struct SkillInstaller: Sendable {
             group: group,
             forceUpdate: forceUpdate,
             fetchIfMissing: true,
+            atCommit: nil,
+            onProgress: onProgress
+        )
+    }
+
+    /// Installs one skill as it is at `commit` rather than at the tip of its ref.
+    ///
+    /// `skiller install` needs this for a pinned skill that has since been moved or deleted
+    /// upstream: resolved at the tip, it would not be found, although the pinned commit still
+    /// has it. Moving the clone moves every skill sharing it, so with other skills already in
+    /// that clone this refuses unless `moveSharedClone` says otherwise.
+    public mutating func install(
+        ref: SkillRef,
+        as explicitName: String,
+        atCommit commit: String,
+        moveSharedClone: Bool,
+        onProgress: (@Sendable (Progress) -> Void)? = nil
+    ) async throws -> [InstallOutcome] {
+        let cloneKey = "\(ref.host)/\(ref.owner)/\(ref.repo)"
+        let sharers = workspace.lock.skills
+            .filter { $0.origin == .git && $0.cloneKey == cloneKey && $0.name != explicitName && $0.commit != commit }
+            .map(\.name)
+        if !sharers.isEmpty && !moveSharedClone {
+            throw InstallError.pinnedCommitNeedsSharedClone(
+                name: explicitName,
+                commit: git.shortCommit(commit),
+                sharers: sharers.sorted()
+            )
+        }
+        return try await install(
+            ref: ref,
+            as: explicitName,
+            group: nil,
+            forceUpdate: false,
+            fetchIfMissing: false,
+            atCommit: commit,
             onProgress: onProgress
         )
     }
@@ -121,12 +172,14 @@ public struct SkillInstaller: Sendable {
     /// - Parameter fetchIfMissing: whether a skill missing from an existing clone triggers one
     ///   fetch and a retry. The retry passes `false`, so a skill that is missing at the tip too
     ///   fails instead of looping.
+    /// - Parameter atCommit: check this commit out before looking for the skill.
     private mutating func install(
         ref: SkillRef,
         as explicitName: String?,
         group: String?,
         forceUpdate: Bool,
         fetchIfMissing: Bool,
+        atCommit: String?,
         onProgress: (@Sendable (Progress) -> Void)?
     ) async throws -> [InstallOutcome] {
         try await git.ensureAvailable()
@@ -165,8 +218,53 @@ public struct SkillInstaller: Sendable {
             )
         }
 
-        let commit = try await git.headCommit(in: repositoryDirectory)
+        var commit = try await git.headCommit(in: repositoryDirectory)
 
+        // Where to put the clone back if the skill turns out not to be at `atCommit` either:
+        // a failed install must not leave the other skills in this clone moved.
+        var headBeforePin: String?
+        if let atCommit, atCommit != commit {
+            if await git.hasLocalChanges(in: repositoryDirectory) {
+                throw RollbackError.localChanges(name: explicitName ?? ref.defaultInstallName, repository: ref.repoSlug)
+            }
+            guard await git.ensureCommit(atCommit, in: repositoryDirectory) else {
+                throw RollbackError.unreachable(name: explicitName ?? ref.defaultInstallName, commit: git.shortCommit(atCommit))
+            }
+            headBeforePin = commit
+            commit = try await git.headCommit(in: repositoryDirectory)
+        }
+        do {
+            return try await resolveAndFinish(
+                ref: ref,
+                explicitName: explicitName,
+                group: group,
+                forceUpdate: forceUpdate,
+                fetchIfMissing: fetchIfMissing,
+                commit: commit,
+                repositoryDirectory: repositoryDirectory,
+                alreadyCloned: alreadyCloned,
+                gitProgress: gitProgress,
+                onProgress: onProgress
+            )
+        } catch {
+            if let headBeforePin { await restoreClone(repositoryDirectory, to: headBeforePin, for: ref) }
+            throw error
+        }
+    }
+
+    /// Finds the requested skills in a clone that is where it should be, and records them.
+    private mutating func resolveAndFinish(
+        ref: SkillRef,
+        explicitName: String?,
+        group: String?,
+        forceUpdate: Bool,
+        fetchIfMissing: Bool,
+        commit: String,
+        repositoryDirectory: URL,
+        alreadyCloned: Bool,
+        gitProgress: (@Sendable (String) -> Void)?,
+        onProgress: (@Sendable (Progress) -> Void)?
+    ) async throws -> [InstallOutcome] {
         // A skill identified by its path needs no scan at all. That matters: on an aggregator
         // repository the scan parses the front matter of every SKILL.md in the clone, of which
         // there can be hundreds of thousands.
@@ -196,7 +294,14 @@ public struct SkillInstaller: Sendable {
                 // An existing clone is used as it is, so a skill pushed after it was made looks
                 // like it does not exist. Fetch once before saying so. The fetch moves the clone
                 // for every skill from this repository; `finishInstall` moves their lock entries
-                // with it.
+                // with it, and a failed retry puts the clone back.
+                //
+                // The fetch ends in a hard reset, and nothing asked for one — unlike
+                // `sync --update`, a mistyped skill id is enough to get here. So uncommitted
+                // edits in the clone stop it, as they stop `sync`.
+                if await git.hasLocalChanges(in: repositoryDirectory) {
+                    throw InstallError.localChangesBlockFetch(notFound: "\(notFound)", repoSlug: ref.repoSlug)
+                }
                 onProgress?(.updating(repo: ref.repoSlug))
                 do {
                     try await git.update(
@@ -212,14 +317,20 @@ public struct SkillInstaller: Sendable {
                         reason: "\(error)"
                     )
                 }
-                return try await install(
-                    ref: ref,
-                    as: explicitName,
-                    group: group,
-                    forceUpdate: false,
-                    fetchIfMissing: false,
-                    onProgress: onProgress
-                )
+                do {
+                    return try await install(
+                        ref: ref,
+                        as: explicitName,
+                        group: group,
+                        forceUpdate: false,
+                        fetchIfMissing: false,
+                        atCommit: nil,
+                        onProgress: onProgress
+                    )
+                } catch {
+                    await restoreClone(repositoryDirectory, to: commit, for: ref)
+                    throw error
+                }
             }
         } else if discovered.isEmpty {
             throw InstallError.noSkillsInRepository(ref.repoSlug)
@@ -246,6 +357,15 @@ public struct SkillInstaller: Sendable {
             alreadyCloned: alreadyCloned,
             onProgress: onProgress
         )
+    }
+
+    /// Puts a clone back at `head` after a failed install moved it, so that the lock, which the
+    /// failure never got to update, is right again for every skill sharing the clone. Should
+    /// even that fail, the lock follows the clone instead: the two must agree either way.
+    private mutating func restoreClone(_ directory: URL, to head: String, for ref: SkillRef) async {
+        if await git.ensureCommit(head, in: directory) { return }
+        guard let current = try? await git.headCommit(in: directory) else { return }
+        try? workspace.updateLock { _ = $0.moveClone("\(ref.host)/\(ref.owner)/\(ref.repo)", to: current) }
     }
 
     /// Links the resolved skills into the workspace and records them, whichever way they were

@@ -23,9 +23,9 @@ public enum SkillSnapshot {
 
     static func files(in directory: URL) -> Listing {
         var listing = Listing()
-        var visited: Set<String> = []
+        var ancestors: Set<String> = []
         let root = directory.resolvingSymlinksInPath().standardizedFileURL
-        walk(root, root: LinkManager.filesystemPath(root), prefix: "", into: &listing, visited: &visited)
+        walk(root, root: LinkManager.filesystemPath(root), prefix: "", into: &listing, ancestors: &ancestors)
         listing.files.sort { $0.path < $1.path }
         listing.escapingLinks.sort()
         return listing
@@ -36,10 +36,14 @@ public enum SkillSnapshot {
         root: String,
         prefix: String,
         into listing: inout Listing,
-        visited: inout Set<String>
+        ancestors: inout Set<String>
     ) {
-        // A symlink pointing back up the tree would otherwise recurse forever.
-        guard visited.insert(directory.path(percentEncoded: false)).inserted else { return }
+        // A symlink pointing back up the tree would otherwise recurse forever. Only the
+        // directories above this one count: a directory reached a second time through an alias
+        // such as `bin -> scripts` is no cycle, and must appear under both names in the copy.
+        let key = directory.path(percentEncoded: false)
+        guard ancestors.insert(key).inserted else { return }
+        defer { ancestors.remove(key) }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: LinkManager.filesystemPath(directory))) ?? []
         for name in names.sorted() where !skippedNames.contains(name) {
             let resolved = directory.appending(path: name).resolvingSymlinksInPath().standardizedFileURL
@@ -55,7 +59,7 @@ public enum SkillSnapshot {
                 isDirectory: &isDirectory
             ) else { continue }  // a dangling link has no content to keep
             if isDirectory.boolValue {
-                walk(resolved, root: root, prefix: path, into: &listing, visited: &visited)
+                walk(resolved, root: root, prefix: path, into: &listing, ancestors: &ancestors)
             } else {
                 listing.files.append((path, resolved))
             }

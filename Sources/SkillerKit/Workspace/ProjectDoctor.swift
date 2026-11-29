@@ -9,9 +9,25 @@ public enum ProjectDoctor {
     public typealias Issue = WorkspaceDoctor.Issue
 
     /// Issues in the project, with paths relative to its root. Empty when there is no manifest.
-    public static func diagnose(projectRoot: URL) throws -> [Issue] {
+    ///
+    /// A manifest that does not parse is an issue like any other rather than an error: doctor
+    /// exists to report what is wrong, and throwing would also skip the workspace checks.
+    public static func diagnose(projectRoot: URL) -> [Issue] {
         let applier = ProjectApplier(projectRoot: projectRoot, installsDirectory: projectRoot)
-        guard let manifest = try ProjectManifest.read(from: applier.manifestFile) else { return [] }
+        let manifest: ProjectManifest
+        do {
+            guard let read = try ProjectManifest.read(from: applier.manifestFile) else { return [] }
+            manifest = read
+        } catch {
+            let reason = (error as? ProjectManifest.ReadError)?.reason ?? "\(error)"
+            return [Issue(
+                kind: .manifestUnreadable,
+                path: "\(ProjectApplier.agentsDirectoryName)/\(ProjectApplier.manifestFileName)",
+                detail: "cannot be read as skiller's manifest: \(reason)",
+                fix: "fix the JSON by hand; if another tool owns this file, skiller cannot share skills through it",
+                isRepairableBySync: false
+            )]
+        }
         var issues: [Issue] = []
 
         for (name, entry) in manifest.skills.sorted(by: { $0.key < $1.key }) {

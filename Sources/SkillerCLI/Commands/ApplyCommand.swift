@@ -139,6 +139,12 @@ struct ApplyCommand: AsyncParsableCommand {
             uniquingKeysWith: { first, _ in first }
         )
 
+        if let reason = outcome.unreadableManifest {
+            print(
+                "warning: .agents/skills.json cannot be read (\(reason)) — linking without it and "
+                    + "leaving it untouched. --pin and --vendor need it fixed first."
+            )
+        }
         for name in outcome.created.sorted() {
             print("link     \(target)/\(name)  ← \(sourceGroup[name] ?? "")")
         }

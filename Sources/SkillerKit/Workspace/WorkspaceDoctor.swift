@@ -22,6 +22,8 @@ public enum WorkspaceDoctor {
             /// An entry's commit is not the one its clone has checked out.
             case commitMismatch
             // Project checks, from `ProjectDoctor`.
+            /// `.agents/skills.json` exists but does not parse or validate.
+            case manifestUnreadable
             /// A vendored copy differs from the hash recorded when it was made.
             case vendorModified
             case vendorMissing
